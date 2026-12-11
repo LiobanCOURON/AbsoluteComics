@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { getFormatPreset, buildGridPanels } from '../shared/formats.mjs';
-import { fixedGapPctForPage } from '../shared/panel-geometry.mjs';
+import { computeNewPanelPlacement, fixedGapPctForPage } from '../shared/panel-geometry.mjs';
 import {
   slugifyProjectName,
   buildRelativeMediaPath,
@@ -506,6 +506,29 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
   }
 
   function createPanel(pageId, panelData = {}) {
+    // "+ Case" : placer la nouvelle case dans un emplacement libre a un ecart
+    // canonique des voisines (elle participe alors au redimensionnement
+    // dynamique a ecart fixe des sa creation) ; a defaut, scinder la plus
+    // grande case existante (splitPanel applique le meme ecart canonique).
+    if (panelData.autoPlace) {
+      const pageRow = db
+        .prepare('SELECT gutter, page_width FROM pages WHERE id = ?')
+        .get(pageId);
+      if (!pageRow) throw new Error('Page introuvable.');
+      const rects = db
+        .prepare('SELECT id, x, y, w, h FROM panels WHERE page_id = ? ORDER BY sort_order ASC')
+        .all(pageId);
+      const placement = computeNewPanelPlacement(rects, fixedGapPctForPage(pageRow));
+      if (placement) {
+        return createPanel(pageId, { ...panelData, autoPlace: false, ...placement });
+      }
+      if (rects.length > 0) {
+        const largest = rects.reduce((a, p) => (p.w * p.h > a.w * a.h ? p : a), rects[0]);
+        return splitPanel(largest.id, largest.w >= largest.h ? 'vertical' : 'horizontal');
+      }
+      return createPanel(pageId, { ...panelData, autoPlace: false, x: 0, y: 0, w: 100, h: 100 });
+    }
+
     const maxRow = db
       .prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM panels WHERE page_id = ?')
       .get(pageId);

@@ -121,6 +121,38 @@ test('SQLite storage initializes seed projects, creates new projects, and saves 
     storage.clearChatMessages(created.project.id);
     assert.equal(storage.getProjectWorkspace(created.project.id).chatMessages.length, 0);
 
+    // "+ Case" auto-placement (ecart canonique) : planche BD pleine -> scission, aucun chevauchement
+    const autoProject = storage.createProject({ title: 'Placement Auto', format: 'bd' });
+    const autoPageId = autoProject.pages[0].id;
+    const beforeAuto = autoProject.panels.filter((p) => p.pageId === autoPageId);
+    const addedPanel = storage.createPanel(autoPageId, { autoPlace: true });
+    const afterAuto = storage.getProjectWorkspace(autoProject.project.id);
+    const afterPanels = afterAuto.panels.filter((p) => p.pageId === autoPageId);
+    assert.equal(afterPanels.length, beforeAuto.length + 1);
+    assert.ok(afterPanels.some((p) => p.id === addedPanel.id));
+    const overlapsAny = afterPanels.some(
+      (p) =>
+        p.id !== addedPanel.id &&
+        addedPanel.x < p.x + p.w &&
+        addedPanel.x + addedPanel.w > p.x &&
+        addedPanel.y < p.y + p.h &&
+        addedPanel.y + addedPanel.h > p.y
+    );
+    assert.equal(overlapsAny, false);
+    const GAP_BD = 1.5; // gouttiere BD 24px / 1654 -> 1.5 arrondi (fixedGapPctForPage)
+    const hasCanonicalNeighbour = afterPanels.some((p) => {
+      if (p.id === addedPanel.id) return false;
+      const yOverlap =
+        Math.min(addedPanel.y + addedPanel.h, p.y + p.h) - Math.max(addedPanel.y, p.y) > 1.5;
+      const xOverlap =
+        Math.min(addedPanel.x + addedPanel.w, p.x + p.w) - Math.max(addedPanel.x, p.x) > 1.5;
+      const dx = Math.max(p.x - (addedPanel.x + addedPanel.w), addedPanel.x - (p.x + p.w));
+      const dy = Math.max(p.y - (addedPanel.y + addedPanel.h), addedPanel.y - (p.y + p.h));
+      return (yOverlap && Math.abs(dx - GAP_BD) <= 0.2) || (xOverlap && Math.abs(dy - GAP_BD) <= 0.2);
+    });
+    assert.ok(hasCanonicalNeighbour);
+    storage.deleteProject(autoProject.project.id);
+
     // Clean delete cascades
     storage.deleteProject(created.project.id);
     assert.equal(storage.getProjectWorkspace(created.project.id), null);

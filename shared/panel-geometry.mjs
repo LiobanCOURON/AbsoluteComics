@@ -22,6 +22,65 @@ export function fixedGapPctForPage(page) {
   return resolveFixedGapPct(Math.max(0.8, (gutter / width) * 100));
 }
 
+/**
+ * Placement for a newly added panel ("+ Case"): a free rectangle that does not
+ * overlap any existing panel and sits exactly one canonical gap away from its
+ * neighbours, so the new panel takes part in fixed-gap dynamic resizing from
+ * the start. Returns null when the page is already full (the caller then
+ * falls back to splitting the largest panel). Coordinates are page % (0..100).
+ */
+export function computeNewPanelPlacement(panels, gapPct = FIXED_GAP_PCT, preferred = {}) {
+  const GAP = resolveFixedGapPct(gapPct);
+  if (!panels || panels.length === 0) return { x: 0, y: 0, w: 100, h: 100 };
+
+  const prefW = clamp(Number(preferred.w) || 40, 8, 100);
+  const prefH = clamp(Number(preferred.h) || 32, 8, 100);
+  const EPS = 0.01;
+  const overlapsAny = (r) =>
+    panels.some(
+      (p) =>
+        r.x < p.x + p.w - EPS &&
+        r.x + r.w > p.x + EPS &&
+        r.y < p.y + p.h - EPS &&
+        r.y + r.h > p.y + EPS
+    );
+  const inside = (r) =>
+    r.x >= -EPS && r.y >= -EPS && r.x + r.w <= 100 + EPS && r.y + r.h <= 100 + EPS;
+
+  const candidates = [];
+  const seen = new Set();
+  const push = (x, y, w, h) => {
+    const r = { x: round1(x), y: round1(y), w: round1(w), h: round1(h) };
+    const key = `${r.x},${r.y},${r.w},${r.h}`;
+    if (seen.has(key) || !inside(r)) return;
+    seen.add(key);
+    candidates.push(r);
+  };
+
+  // Preferred-size anchors snapped one canonical gap from existing edges.
+  const xs = [0, 100 - prefW];
+  const ys = [0, 100 - prefH];
+  for (const p of panels) {
+    xs.push(p.x + p.w + GAP, p.x - GAP - prefW);
+    ys.push(p.y + p.h + GAP, p.y - GAP - prefH);
+  }
+  for (const x of xs) for (const y of ys) push(x, y, prefW, prefH);
+
+  // Same-size slots beside each panel (fits a freed slot of a templated page).
+  for (const p of panels) {
+    push(p.x + p.w + GAP, p.y, p.w, p.h);
+    push(p.x - GAP - p.w, p.y, p.w, p.h);
+    push(p.x, p.y + p.h + GAP, p.w, p.h);
+    push(p.x, p.y - GAP - p.h, p.w, p.h);
+  }
+
+  candidates.sort((a, b) => a.y - b.y || a.x - b.x);
+  for (const r of candidates) {
+    if (!overlapsAny(r)) return r;
+  }
+  return null;
+}
+
 export function parsePolygonVertices(clipPolygon) {
   if (!clipPolygon) {
     return [

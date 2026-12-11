@@ -23,6 +23,7 @@ import {
   buildPanelSvgPathData,
   buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
+  computeNewPanelPlacement,
   computeObliqueSiblingAdaptation,
   computePanelShapeOverflow,
   computeRectShapeSiblingAdaptation,
@@ -397,4 +398,49 @@ test('fixedGapPctForPage derives the canonical gap from the page gutter', () => 
   assert.equal(fixedGapPctForPage({ gutter: 24, pageWidth: 1654 }), 1.5);
   assert.equal(fixedGapPctForPage({ gutter: 56, pageWidth: 800 }), 7);
   assert.equal(fixedGapPctForPage({ gutter: 0, pageWidth: 800 }), 2.4);
+});
+
+test('computeNewPanelPlacement finds a free slot one canonical gap from neighbours', () => {
+  const panels = [{ id: 'a', x: 0, y: 0, w: 100, h: 40 }];
+  const placed = computeNewPanelPlacement(panels, 2.4);
+  assert.deepEqual(placed, { x: 0, y: 42.4, w: 40, h: 32 });
+});
+
+test('computeNewPanelPlacement returns null on a full page and full frame on an empty page', () => {
+  assert.deepEqual(computeNewPanelPlacement([], 2.4), { x: 0, y: 0, w: 100, h: 100 });
+  const full = [
+    { id: '1', x: 0, y: 0, w: 48.8, h: 48.8 },
+    { id: '2', x: 51.2, y: 0, w: 48.8, h: 48.8 },
+    { id: '3', x: 0, y: 51.2, w: 48.8, h: 48.8 },
+    { id: '4', x: 51.2, y: 51.2, w: 48.8, h: 48.8 },
+  ];
+  assert.equal(computeNewPanelPlacement(full, 2.4), null);
+
+  // Freed bottom-right slot: placement must not overlap and must sit one gap away.
+  const placed = computeNewPanelPlacement(full.slice(0, 3), 2.4);
+  assert.ok(placed);
+  const overlap = full
+    .slice(0, 3)
+    .some(
+      (p) =>
+        placed.x < p.x + p.w &&
+        placed.x + placed.w > p.x &&
+        placed.y < p.y + p.h &&
+        placed.y + placed.h > p.y
+    );
+  assert.equal(overlap, false);
+  const seps = full
+    .slice(0, 3)
+    .map((p) =>
+      Math.max(
+        p.x - (placed.x + placed.w),
+        placed.x - (p.x + p.w),
+        p.y - (placed.y + placed.h),
+        placed.y - (p.y + p.h)
+      )
+    );
+  assert.ok(
+    Math.min(...seps) >= 2.4 - 0.01 && Math.min(...seps) <= 2.4 + 0.6,
+    `separations=${seps}`
+  );
 });

@@ -1282,10 +1282,7 @@ function bindBoardEvents(
     if (!activePage) return;
     try {
       const res = await apiRequest('POST', `/api/pages/${encodeURIComponent(activePage.id)}/panels`, {
-        x: 12,
-        y: 12,
-        w: 40,
-        h: 32,
+        autoPlace: true,
       });
       actions.selectPanel(res.panel.id, false);
       await actions.refreshWorkspace(activePage.id);

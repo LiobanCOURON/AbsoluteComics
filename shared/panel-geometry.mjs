@@ -650,8 +650,12 @@ export function setEdgeInclinationDeg(vertices, edgeIndex, inclinationDeg) {
 /**
  * Adapts a rectangular sibling panel when curves or corner rounding change.
  * Curves on a shared edge are mirrored (opposite local normals) so the gutter
- * keeps a continuous shape. Shared corners are mirrored too: one panel gains
- * what the other loses, which keeps the gutter thickness even.
+ * keeps a continuous shape. Shared corners are mirrored too:
+ * - a forward (negative) radius bulges into the sibling, so the sibling cuts
+ *   that corner by the same amount to keep the gutter thickness even ;
+ * - an inward (positive) radius cuts the edited corner, and the sibling gets
+ *   the same cut so both panels deform to correspond ("u" against "u").
+ * In both cases the sibling ends up with |radius| on the matching corner.
  */
 export function computeRectShapeSiblingAdaptation(
   panels,
@@ -695,6 +699,11 @@ export function computeRectShapeSiblingAdaptation(
       entry.changed = true;
     }
   };
+  // A corner shared with a sibling must "correspond": whatever the sign of the
+  // edited radius, the sibling takes the same magnitude as an inward cut
+  // (negative = forward bulge into the sibling, positive = inward cut of the
+  // edited panel). |r| on the sibling covers both cases.
+  const mirrorCorner = (radius) => Math.abs(round1(radius));
 
   for (const b of panels) {
     if (b.id === editedPanelId || b.clipPolygon) continue;
@@ -709,29 +718,29 @@ export function computeRectShapeSiblingAdaptation(
     if (gapRight >= -0.5 && gapRight <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 3, -curves[1]);
-      setCorner(entry, 0, Math.max(0, -radii[1]));
-      setCorner(entry, 3, Math.max(0, -radii[2]));
+      setCorner(entry, 0, mirrorCorner(radii[1]));
+      setCorner(entry, 3, mirrorCorner(radii[2]));
     }
     // Neighbour on the left: A TL/BL -> B TR/BR
     if (gapLeft >= -0.5 && gapLeft <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 1, -curves[3]);
-      setCorner(entry, 1, Math.max(0, -radii[0]));
-      setCorner(entry, 2, Math.max(0, -radii[3]));
+      setCorner(entry, 1, mirrorCorner(radii[0]));
+      setCorner(entry, 2, mirrorCorner(radii[3]));
     }
     // Neighbour below: A BL/BR -> B TL/TR
     if (gapBelow >= -0.5 && gapBelow <= maxGap && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 0, -curves[2]);
-      setCorner(entry, 0, Math.max(0, -radii[3]));
-      setCorner(entry, 1, Math.max(0, -radii[2]));
+      setCorner(entry, 0, mirrorCorner(radii[3]));
+      setCorner(entry, 1, mirrorCorner(radii[2]));
     }
     // Neighbour above: A TL/TR -> B BL/BR
     if (gapAbove >= -0.5 && gapAbove <= maxGap && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 2, -curves[0]);
-      setCorner(entry, 3, Math.max(0, -radii[0]));
-      setCorner(entry, 2, Math.max(0, -radii[1]));
+      setCorner(entry, 3, mirrorCorner(radii[0]));
+      setCorner(entry, 2, mirrorCorner(radii[1]));
     }
   }
 

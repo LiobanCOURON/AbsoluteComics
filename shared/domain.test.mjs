@@ -242,6 +242,20 @@ test('computeRectShapeSiblingAdaptation mirrors forward corners as inward cuts',
   assert.equal(updates[0].patch.cornerRadii, '[8,0,0,0]');
 });
 
+test('computeRectShapeSiblingAdaptation also mirrors inward corner cuts', () => {
+  const panels = [
+      { id: 'a', x: 0, y: 0, w: 48, h: 40, cornerRadii: '[0,0,0,12]' },
+      { id: 'b', x: 0, y: 42, w: 48, h: 58, cornerRadii: '[8,0,0,0]' },
+    ];
+    const updates = computeRectShapeSiblingAdaptation(panels, 'a', [0, 0, 0, 0], [0, 0, 0, 12], {
+      fixedGap: true,
+    });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].id, 'b');
+  // The glued case below takes the same magnitude so both corners correspond
+  assert.equal(updates[0].patch.cornerRadii, '[12,0,0,0]');
+});
+
 test('inclination helpers snap to 45 degrees and keep the cut inside the panel', () => {
   assert.equal(snapAngleTo45(43), 45);
   assert.equal(snapAngleTo45(40), 40);

@@ -4,7 +4,7 @@ import {
   applyCornerShapeRect,
   buildPanelShapeSvgPathData,
   buildPanelSvgPathData,
-  buildRoundedRectPathData,
+  buildRectShapePathData,
   computeAdjacentPanelsOnResize,
   computeCanonicalGapRealignment,
   computeEdgeGeometry,
@@ -1098,7 +1098,6 @@ function updateLiveShapeInDom(
   if (!surfaceEl) return;
 
   const radii = parseCornerRadii(cornerRadii);
-  const hasRadii = radii.some((r) => Math.abs(r) > 0.2);
   let path01;
   let path100;
   let activeVerts;
@@ -1111,22 +1110,21 @@ function updateLiveShapeInDom(
     activeCurves = curves;
     path01 = buildPanelSvgPathData(verts, curves, 1, 1, modes);
     path100 = buildPanelSvgPathData(verts, curves, 100, 100, modes);
-  } else if (hasRadii) {
-    path01 = buildRoundedRectPathData(radii, 1, 1);
-    path100 = buildRoundedRectPathData(radii, 100, 100);
   } else {
+    // Rounded corners and curved/peaked edges render together: an edge
+    // excroissance works on a rounded panel too, and corner drags keep the
+    // panel's own edge curves visible.
     const rect = [
       [0, 0],
       [100, 0],
       [100, 100],
       [0, 100],
     ];
-    const curves = edgeCurves || [0, 0, 0, 0];
-    const modes = parseEdgeModes(edgeModes ?? panel.edgeModes, 4);
     activeVerts = rect;
-    activeCurves = curves;
-    path01 = buildPanelSvgPathData(rect, curves, 1, 1, modes);
-    path100 = buildPanelSvgPathData(rect, curves, 100, 100, modes);
+    activeCurves = edgeCurves || parseEdgeCurves(panel.edgeCurves, 4);
+    const modes = parseEdgeModes(edgeModes ?? panel.edgeModes, 4);
+    path01 = buildRectShapePathData(radii, activeCurves, modes, 1, 1);
+    path100 = buildRectShapePathData(radii, activeCurves, modes, 100, 100);
   }
 
   if (clipPathEl) clipPathEl.setAttribute('d', path01);
@@ -2246,7 +2244,7 @@ function bindBoardEvents(
           panelId,
           [0, 0, 0, 0],
           radii,
-          { fixedGap, gapPct }
+          { fixedGap, gapPct, mirrorEdges: false }
         );
         for (const u of shapeSibs) applyLiveSiblingUpdate(container, pagePanels, u);
         return { adjacents, shapeSibs };
@@ -2284,7 +2282,7 @@ function bindBoardEvents(
           panelId,
           [0, 0, 0, 0],
           latestRadii,
-          { fixedGap, gapPct }
+          { fixedGap, gapPct, mirrorEdges: false }
         );
         const updates = withCanonicalRealignment(
           pagePanels,
@@ -2295,7 +2293,6 @@ function bindBoardEvents(
                 patch: {
                   ...latestRect,
                   cornerRadii: formatCornerRadii(latestRadii),
-                  edgeCurves: null,
                 },
               },
             ],

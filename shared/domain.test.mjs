@@ -20,6 +20,7 @@ import {
 import { buildPdfFromJpegPages } from './pdf-builder.mjs';
 import {
   applyCornerShapeRect,
+  buildPanelShapeSvgPathData,
   buildPanelSvgPathData,
   buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
@@ -574,4 +575,83 @@ test('computeCanonicalGapRealignment leaves intentional wide gaps untouched', ()
     { id: 'b', x: 55, y: 0, w: 45, h: 50 }, // écart volontaire de 15 (> bande de détection)
   ];
   assert.deepEqual(computeCanonicalGapRealignment(panels, [], { gapPct: 1.5 }), []);
+});
+
+test('buildPanelShapeSvgPathData combines rounded corners and edge curves', () => {
+  // Les arrondis ne masquent plus les bords courbes/pointus : une
+  // excroissance de bord fonctionne sur une case arrondie.
+  const rounded = buildPanelShapeSvgPathData(
+    { cornerRadii: '[10,10,10,10]', edgeCurves: '[20,0,0,0]' },
+    100,
+    100
+  );
+  assert.ok(rounded.startsWith('M 10.00 0.00'), rounded);
+  assert.ok(rounded.includes('Q 50.00 -40.00 90.00 0.00'), rounded);
+
+  const peak = buildPanelShapeSvgPathData(
+    {
+      cornerRadii: '[10,10,10,10]',
+      edgeCurves: '[20,0,0,0]',
+      edgeModes: '["peak","curve","curve","curve"]',
+    },
+    100,
+    100
+  );
+  assert.ok(peak.includes('L 50.00 -20.00 L 90.00 0.00'), peak);
+  assert.ok(!peak.includes('Q'), peak);
+});
+
+test('computePanelShapeOverflow accounts for edge curves on rounded panels', () => {
+  const ov = computePanelShapeOverflow({ cornerRadii: '[10,10,10,10]', edgeCurves: '[20,0,0,0]' });
+  assert.equal(ov.top, 20);
+  assert.equal(ov.left, 0);
+  assert.equal(ov.right, 0);
+  assert.equal(ov.bottom, 0);
+});
+
+test('computeRectShapeSiblingAdaptation deforms an oblique sibling like a diagonal', () => {
+  // Case du haut (bord du bas courbe) au-dessus d'une case polygonale collée :
+  // le bord de la polygone qui fait face reçoit la courbe miroir + le mode.
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 48, h: 40 },
+    { id: 'b', x: 0, y: 42, w: 48, h: 58, clipPolygon: '10 0, 100 0, 100 100, 0 100, 0 10' },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(
+    panels,
+    'a',
+    [0, 0, -12, 0],
+    [0, 0, 0, 0],
+    { fixedGap: true, edgeModes: ['curve', 'curve', 'peak', 'curve'] }
+  );
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].id, 'b');
+  const curves = JSON.parse(updates[0].patch.edgeCurves);
+  const modes = JSON.parse(updates[0].patch.edgeModes);
+  assert.equal(curves.length, 5);
+  assert.equal(curves[0], 12); // bord du haut de b : miroir du bas de a
+  assert.equal(modes[0], 'peak');
+});
+
+test('computeRectShapeSiblingAdaptation keeps sibling edge curves on corner-only gestures', () => {
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 48, h: 40 },
+    {
+      id: 'b',
+      x: 50.4,
+      y: 0,
+      w: 49.6,
+      h: 40,
+      edgeCurves: '[0,0,0,8]',
+      edgeModes: '["curve","curve","curve","peak"]',
+    },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(panels, 'a', [0, 0, 0, 0], [0, -8, 0, 0], {
+    fixedGap: true,
+    mirrorEdges: false,
+  });
+  const b = updates.find((u) => u.id === 'b');
+  assert.ok(b);
+  assert.equal(JSON.parse(b.patch.edgeCurves)[3], 8); // la courbe collée de b est préservée
+  assert.equal(JSON.parse(b.patch.edgeModes)[3], 'peak');
+  assert.equal(b.patch.cornerRadii, '[8,0,0,0]'); // le coin avant de a coupe toujours b
 });

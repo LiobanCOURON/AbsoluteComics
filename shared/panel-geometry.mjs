@@ -235,6 +235,93 @@ export function buildRoundedRectPathData(cornerRadii, width = 100, height = 100)
 }
 
 /**
+ * Unified rectangle outline: rounded corners AND curved/peaked edges combined.
+ * Edge order: top, right, bottom, left. A positive curve bulges outward
+ * (screen coordinates, clockwise edges) — an "excroissance"; mode 'peak'
+ * renders two straight segments meeting at the displaced midpoint ("en
+ * pointe"), the default renders a quadratic arc. Corner radii follow
+ * buildRoundedRectPathData (negative = forward, drawn with |r|). Returned
+ * segments carry coordinates already scaled to the requested pixel size, so
+ * the SVG serializer and the canvas walker share one source of truth.
+ */
+export function buildRectShapeSegments(cornerRadii, edgeCurves, edgeModes, width = 100, height = 100) {
+  const radii = parseCornerRadii(cornerRadii).map((r) => Math.abs(r));
+  const curves = parseEdgeCurves(edgeCurves, 4);
+  const modes = parseEdgeModes(edgeModes, 4);
+  const scaleX = width / 100;
+  const scaleY = height / 100;
+  const bulgeScale = (scaleX + scaleY) / 2;
+  const [tl, tr, br, bl] = radii.map((r) => (r < 0.15 ? 0 : r));
+  const k = 0.5522847498;
+  const segs = [];
+  const P = (x, y) => [x * scaleX, y * scaleY];
+
+  // One straight-or-deformed edge segment, outward normal n (local 0..100).
+  const edge = (idx, a, b, n) => {
+    const curve = curves[idx];
+    if (Math.abs(curve) <= 0.15) {
+      const [ex, ey] = P(b[0], b[1]);
+      segs.push({ type: 'L', x: ex, y: ey });
+      return;
+    }
+    const mx = (a[0] + b[0]) / 2;
+    const my = (a[1] + b[1]) / 2;
+    const bulge = curve * bulgeScale;
+    const apex = [mx * scaleX + n[0] * bulge, my * scaleY + n[1] * bulge];
+    if (modes[idx] === 'peak') {
+      segs.push({ type: 'L', x: apex[0], y: apex[1] });
+      const [ex, ey] = P(b[0], b[1]);
+      segs.push({ type: 'L', x: ex, y: ey });
+    } else {
+      const [cx, cy] = [mx * scaleX + n[0] * bulge * 2, my * scaleY + n[1] * bulge * 2];
+      const [ex, ey] = P(b[0], b[1]);
+      segs.push({ type: 'Q', cx, cy, x: ex, y: ey });
+    }
+  };
+  const corner = (r, entry, exit, t0, t3) => {
+    if (r < 0.15) return;
+    const [e0x, e0y] = P(entry[0], entry[1]);
+    const [ex, ey] = P(exit[0], exit[1]);
+    segs.push({
+      type: 'C',
+      c1x: e0x + t0[0] * r * k * scaleX,
+      c1y: e0y + t0[1] * r * k * scaleY,
+      c2x: ex - t3[0] * r * k * scaleX,
+      c2y: ey - t3[1] * r * k * scaleY,
+      x: ex,
+      y: ey,
+    });
+  };
+
+  // Start just after the top-left corner, walk clockwise.
+  const [m0x, m0y] = P(tl, 0);
+  segs.push({ type: 'M', x: m0x, y: m0y });
+  edge(0, [tl, 0], [100 - tr, 0], [0, -1]);
+  corner(tr, [100 - tr, 0], [100, tr], [1, 0], [0, 1]);
+  edge(1, [100, tr], [100, 100 - br], [1, 0]);
+  corner(br, [100, 100 - br], [100 - br, 100], [0, 1], [-1, 0]);
+  edge(2, [100 - br, 100], [bl, 100], [0, 1]);
+  corner(bl, [bl, 100], [0, 100 - bl], [-1, 0], [0, -1]);
+  edge(3, [0, 100 - bl], [0, tl], [-1, 0]);
+  corner(tl, [0, tl], [tl, 0], [0, -1], [1, 0]);
+  return segs;
+}
+
+/** Serializes buildRectShapeSegments as an SVG path (0..100 box scaled). */
+export function buildRectShapePathData(cornerRadii, edgeCurves, edgeModes, width = 100, height = 100) {
+  const segs = buildRectShapeSegments(cornerRadii, edgeCurves, edgeModes, width, height);
+  const f = (v) => v.toFixed(2);
+  return segs
+    .map((s) => {
+      if (s.type === 'M') return `M ${f(s.x)} ${f(s.y)}`;
+      if (s.type === 'L') return `L ${f(s.x)} ${f(s.y)}`;
+      if (s.type === 'Q') return `Q ${f(s.cx)} ${f(s.cy)} ${f(s.x)} ${f(s.y)}`;
+      return `C ${f(s.c1x)} ${f(s.c1y)} ${f(s.c2x)} ${f(s.c2y)} ${f(s.x)} ${f(s.y)}`;
+    })
+    .join(' ') + ' Z';
+}
+
+/**
  * Removes the expansion implied by negative ("en avant") corner radii to
  * recover the logical panel rectangle. Positive radii never expand the rect.
  */
@@ -271,7 +358,9 @@ export function applyCornerShapeRect(baseRect, cornerRadii) {
 
 /**
  * Unified shape path builder used by the board and the export compositor.
- * Priority: oblique polygon + edge curves > rounded rectangle > curved rectangle.
+ * Oblique polygons use their vertices; rectangles combine rounded corners
+ * AND curved/peaked edges in one shape (an edge excroissance works on a
+ * rounded panel too).
  */
 export function buildPanelShapeSvgPathData(panel, width = 100, height = 100) {
   if (panel?.clipPolygon) {
@@ -284,22 +373,7 @@ export function buildPanelShapeSvgPathData(panel, width = 100, height = 100) {
       parseEdgeModes(panel.edgeModes, verts.length)
     );
   }
-  if (hasCornerRadii(panel)) {
-    return buildRoundedRectPathData(panel.cornerRadii, width, height);
-  }
-  const curves = parseEdgeCurves(panel?.edgeCurves, 4);
-  return buildPanelSvgPathData(
-    [
-      [0, 0],
-      [100, 0],
-      [100, 100],
-      [0, 100],
-    ],
-    curves,
-    width,
-    height,
-    parseEdgeModes(panel?.edgeModes, 4)
-  );
+  return buildRectShapePathData(panel?.cornerRadii, panel?.edgeCurves, panel?.edgeModes, width, height);
 }
 
 /**
@@ -322,15 +396,14 @@ export function computePanelShapeOverflow(panel) {
     if (y > maxY) maxY = y;
   };
   for (const [vx, vy] of verts) consider(vx, vy);
-  // Curves only affect the path when they win the priority (polygon, or
-  // rect without corner radii) — mirror buildPanelShapeSvgPathData.
-  if (panel?.clipPolygon || !hasCornerRadii(panel)) {
-    const curves = parseEdgeCurves(panel?.edgeCurves, verts.length);
-    for (let i = 0; i < verts.length; i += 1) {
-      if (Math.abs(curves[i]) <= 0.15) continue;
-      const g = computeEdgeGeometry(verts[i], verts[(i + 1) % verts.length], curves[i], 1, 1);
-      consider(g.hx, g.hy);
-    }
+  // Curves and peak apexes always affect the path: the combined rect builder
+  // renders rounded corners and curved/peaked edges together, so an edge
+  // excroissance overflows even on a rounded panel.
+  const curves = parseEdgeCurves(panel?.edgeCurves, verts.length);
+  for (let i = 0; i < verts.length; i += 1) {
+    if (Math.abs(curves[i]) <= 0.15) continue;
+    const g = computeEdgeGeometry(verts[i], verts[(i + 1) % verts.length], curves[i], 1, 1);
+    consider(g.hx, g.hy);
   }
   const f10 = (v) => Math.floor(v * 10) / 10;
   const c10 = (v) => Math.ceil(v * 10) / 10;
@@ -880,21 +953,27 @@ export function setEdgeInclinationDeg(vertices, edgeIndex, inclinationDeg) {
 }
 
 /**
- * Adapts a rectangular sibling panel when curves or corner rounding change.
- * Curves on a shared edge are mirrored (opposite local normals) so the gutter
- * keeps a continuous shape. Shared corners are mirrored too:
+ * Adapts sibling panels when curves or corner rounding change — the same
+ * "shared edge corresponds" rule as the oblique diagonals. Curves on a shared
+ * edge are mirrored (opposite local normals) so the gutter keeps a continuous
+ * shape, and mode "peak" follows the curve. Siblings can be plain rectangles
+ * OR oblique polygons: a polygon sibling receives the mirror on the edge that
+ * faces back toward the edited panel (nearest midpoint wins). Shared corners
+ * are mirrored too (rect siblings only):
  * - a forward (negative) radius bulges into the sibling, so the sibling cuts
  *   that corner by the same amount to keep the gutter thickness even ;
  * - an inward (positive) radius cuts the edited corner, and the sibling gets
  *   the same cut so both panels deform to correspond ("u" against "u").
  * In both cases the sibling ends up with |radius| on the matching corner.
+ * Set mirrorEdges to false for corner-only gestures, so a sibling's own edge
+ * curves and modes are left untouched instead of being erased.
  */
 export function computeRectShapeSiblingAdaptation(
   panels,
   editedPanelId,
   newCurves,
   newCornerRadii,
-  { fixedGap = true, gapPct = FIXED_GAP_PCT, maxGap = 6.5, edgeModes = null } = {}
+  { fixedGap = true, gapPct = FIXED_GAP_PCT, maxGap = 6.5, edgeModes = null, mirrorEdges = true } = {}
 ) {
   if (!fixedGap) return [];
   const detectMax = Math.max(maxGap, resolveFixedGapPct(gapPct) + 1.5);
@@ -902,19 +981,16 @@ export function computeRectShapeSiblingAdaptation(
   if (!edited) return [];
 
   const updates = new Map();
-  const curves = parseEdgeCurves(newCurves, 4);
-  const radii = parseCornerRadii(newCornerRadii);
-  const modes = parseEdgeModes(edgeModes ?? edited.edgeModes, 4);
   const overlap = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1) > 1.5;
   const right = edited.x + edited.w;
   const bottom = edited.y + edited.h;
 
-  const getCurrent = (b) => {
+  const getCurrent = (b, count = 4) => {
     if (!updates.has(b.id)) {
       updates.set(b.id, {
         id: b.id,
-        edgeCurves: parseEdgeCurves(b.edgeCurves, 4),
-        edgeModes: parseEdgeModes(b.edgeModes, 4),
+        edgeCurves: parseEdgeCurves(b.edgeCurves, count),
+        edgeModes: parseEdgeModes(b.edgeModes, count),
         cornerRadii: parseCornerRadii(b.cornerRadii),
         changed: false,
       });
@@ -946,48 +1022,140 @@ export function computeRectShapeSiblingAdaptation(
   // edited panel). |r| on the sibling covers both cases.
   const mirrorCorner = (radius) => Math.abs(round1(radius));
 
+  // The edited panel's own edges (rect = the four cardinal edges; polygon =
+  // its vertices) with outward normals, so each direction maps onto the edge
+  // that actually faces it.
+  const verts = parsePolygonVertices(edited.clipPolygon);
+  const curves = parseEdgeCurves(newCurves, verts.length);
+  const modes = parseEdgeModes(edgeModes ?? edited.edgeModes, verts.length);
+  const radii = parseCornerRadii(newCornerRadii);
+  const editedIsPoly = Boolean(edited.clipPolygon);
+
+  const edgeNormal = (p0, p1) => {
+    const dx = p1[0] - p0[0];
+    const dy = p1[1] - p0[1];
+    const len = Math.hypot(dx, dy) || 1;
+    return [dy / len, -dx / len];
+  };
+  const pageMid = (panel, local0, local1) => [
+    panel.x + ((local0[0] + local1[0]) / 2) * (panel.w / 100),
+    panel.y + ((local0[1] + local1[1]) / 2) * (panel.h / 100),
+  ];
+
+  // The edited edge facing one cardinal direction: exact for rectangles,
+  // dominant normal (longest edge wins ties) for polygons.
+  const facingEdge = (dir) => {
+    let best = -1;
+    let bestDot = 0.5;
+    let bestLen = -1;
+    for (let i = 0; i < verts.length; i += 1) {
+      const n = edgeNormal(verts[i], verts[(i + 1) % verts.length]);
+      const dot = n[0] * dir[0] + n[1] * dir[1];
+      if (dot < bestDot) continue;
+      const len = Math.hypot(verts[(i + 1) % verts.length][0] - verts[i][0], verts[(i + 1) % verts.length][1] - verts[i][1]);
+      if (dot > bestDot + 1e-9 || len > bestLen) {
+        best = i;
+        bestDot = Math.max(bestDot, dot);
+        bestLen = len;
+      }
+    }
+    return best;
+  };
+
+  // Mirror target on a polygon sibling: its edge facing back toward the
+  // edited panel (normal opposing dir), the one nearest the edited edge.
+  const facingBackEdge = (sibVerts, dir, refMid, sibling) => {
+    let best = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < sibVerts.length; i += 1) {
+      const n = edgeNormal(sibVerts[i], sibVerts[(i + 1) % sibVerts.length]);
+      if (n[0] * -dir[0] + n[1] * -dir[1] < 0.5) continue;
+      const mid = pageMid(sibling, sibVerts[i], sibVerts[(i + 1) % sibVerts.length]);
+      const dist = Math.hypot(mid[0] - refMid[0], mid[1] - refMid[1]);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    return best;
+  };
+
+  // Directions: outward normal, band gap test of a sibling on that side,
+  // perpendicular overlap, and the sibling rect edge facing back. Corner
+  // mirrors per direction: [sibling corner idx, edited radii idx].
+  const DIRS = [
+    {
+      n: [1, 0],
+      gap: (b) => b.x - right,
+      perp: (b) => overlap(edited.y, bottom, b.y, b.y + b.h),
+      rectEdge: 3,
+      corners: [
+        [0, 1],
+        [3, 2],
+      ],
+    },
+    {
+      n: [-1, 0],
+      gap: (b) => edited.x - (b.x + b.w),
+      perp: (b) => overlap(edited.y, bottom, b.y, b.y + b.h),
+      rectEdge: 1,
+      corners: [
+        [1, 0],
+        [2, 3],
+      ],
+    },
+    {
+      n: [0, 1],
+      gap: (b) => b.y - bottom,
+      perp: (b) => overlap(edited.x, right, b.x, b.x + b.w),
+      rectEdge: 0,
+      corners: [
+        [0, 3],
+        [1, 2],
+      ],
+    },
+    {
+      n: [0, -1],
+      gap: (b) => edited.y - (b.y + b.h),
+      perp: (b) => overlap(edited.x, right, b.x, b.x + b.w),
+      rectEdge: 2,
+      corners: [
+        [3, 0],
+        [2, 1],
+      ],
+    },
+  ];
+
   for (const b of panels) {
-    if (b.id === editedPanelId || b.clipPolygon) continue;
+    if (b.id === editedPanelId) continue;
+    const isPoly = Boolean(b.clipPolygon);
+    const sibVerts = isPoly ? parsePolygonVertices(b.clipPolygon) : null;
+    const entry = getCurrent(b, isPoly ? sibVerts.length : 4);
     const bRight = b.x + b.w;
     const bBottom = b.y + b.h;
-    const gapRight = b.x - right;
-    const gapLeft = edited.x - bRight;
-    const gapBelow = b.y - bottom;
-    const gapAbove = edited.y - bBottom;
 
-    // Neighbour on the right: A TR/BR -> B TL/BL
-    // (negative gaps = the neighbour already overlaps the edited panel; it is
-    // kept in the band so shapes stay mirrored there too)
-    if (gapRight >= -detectMax && gapRight <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
-      const entry = getCurrent(b);
-      setCurve(entry, 3, -curves[1]);
-      setMode(entry, 3, modes[1]);
-      setCorner(entry, 0, mirrorCorner(radii[1]));
-      setCorner(entry, 3, mirrorCorner(radii[2]));
-    }
-    // Neighbour on the left: A TL/BL -> B TR/BR
-    if (gapLeft >= -detectMax && gapLeft <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
-      const entry = getCurrent(b);
-      setCurve(entry, 1, -curves[3]);
-      setMode(entry, 1, modes[3]);
-      setCorner(entry, 1, mirrorCorner(radii[0]));
-      setCorner(entry, 2, mirrorCorner(radii[3]));
-    }
-    // Neighbour below: A BL/BR -> B TL/TR
-    if (gapBelow >= -detectMax && gapBelow <= detectMax && overlap(edited.x, right, b.x, bRight)) {
-      const entry = getCurrent(b);
-      setCurve(entry, 0, -curves[2]);
-      setMode(entry, 0, modes[2]);
-      setCorner(entry, 0, mirrorCorner(radii[3]));
-      setCorner(entry, 1, mirrorCorner(radii[2]));
-    }
-    // Neighbour above: A TL/TR -> B BL/BR
-    if (gapAbove >= -detectMax && gapAbove <= detectMax && overlap(edited.x, right, b.x, bRight)) {
-      const entry = getCurrent(b);
-      setCurve(entry, 2, -curves[0]);
-      setMode(entry, 2, modes[0]);
-      setCorner(entry, 3, mirrorCorner(radii[0]));
-      setCorner(entry, 2, mirrorCorner(radii[1]));
+    for (const dir of DIRS) {
+      const gap = dir.gap(b);
+      // Negative gaps = the sibling already overlaps the edited panel; it is
+      // kept in the band so shapes stay mirrored there too.
+      if (gap < -detectMax || gap > detectMax) continue;
+      if (!dir.perp(b)) continue;
+
+      const editedIdx = facingEdge(dir.n);
+      if (mirrorEdges && editedIdx >= 0) {
+        const refMid = pageMid(edited, verts[editedIdx], verts[(editedIdx + 1) % verts.length]);
+        const target = isPoly ? facingBackEdge(sibVerts, dir.n, refMid, b) : dir.rectEdge;
+        if (target >= 0) {
+          setCurve(entry, target, -curves[editedIdx]);
+          setMode(entry, target, modes[editedIdx]);
+        }
+      }
+      // Corner mirroring stays between rectangles (polygons have no radii).
+      if (!isPoly && !editedIsPoly) {
+        for (const [sibCorner, editedCorner] of dir.corners) {
+          setCorner(entry, sibCorner, mirrorCorner(radii[editedCorner]));
+        }
+      }
     }
   }
 

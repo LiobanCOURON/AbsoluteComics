@@ -1,4 +1,4 @@
-import { getFormatPreset, getLayoutTemplates } from '/shared/formats.mjs';
+import { getFormatPreset } from '/shared/formats.mjs';
 import { computePanelComfyDimensions } from '/shared/comfy-math.mjs';
 import {
   applyCornerShapeRect,
@@ -268,7 +268,6 @@ export function renderBoardView(container, state, actions) {
   }
 
   const preset = getFormatPreset(ws.project.format);
-  const templates = getLayoutTemplates(ws.project.format);
   const activePage = ws.pages.find((p) => p.id === state.activePageId) || ws.pages[0];
   const pagePanels = activePage
     ? ws.panels.filter((p) => p.pageId === activePage.id).sort((a, b) => a.sortOrder - b.sortOrder)
@@ -603,14 +602,6 @@ export function renderBoardView(container, state, actions) {
           <button type="button" class="${boardMode === 'resize' ? 'is-active' : ''}" data-board-mode="resize" title="Redimensionner les cases, bords obliques et courbures">Redimensionner</button>
           <button type="button" class="${boardMode === 'move' ? 'is-active' : ''}" data-board-mode="move" title="Déplacer les médias à l'intérieur des cases">Déplacer</button>
         </div>
-        <button type="button" class="btn btn-tool btn-sm ${ws.project.grayscale ? 'is-active' : ''}" data-toggle-ink aria-pressed="${ws.project.grayscale ? 'true' : 'false'}" title="Basculer le rendu encre noir et blanc">Encre</button>
-        <button type="button" class="btn btn-tool btn-sm ${ws.project.screentone ? 'is-active' : ''}" data-toggle-tone aria-pressed="${ws.project.screentone ? 'true' : 'false'}" title="Basculer les trames halftone">Trame</button>
-        <select id="board-template-select" class="select" style="width:auto;" aria-label="Gabarit de grille">
-          ${templates
-            .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.label)}</option>`)
-            .join('')}
-        </select>
-        <button type="button" class="btn btn-sm" id="btn-apply-template">Appliquer gabarit</button>
         <button type="button" class="btn btn-sm" id="btn-add-panel">+ Case</button>
         <select id="board-zoom-select" class="select tabular" style="width:auto;" aria-label="Zoom de la planche">
           <option value="0.3" ${zoom === 0.3 ? 'selected' : ''}>30%</option>
@@ -1239,28 +1230,6 @@ function bindBoardEvents(
   // Page tabs & top toolbar
   container.querySelector('[data-go-home]')?.addEventListener('click', () => actions.goHome());
 
-  container.querySelector('[data-toggle-ink]')?.addEventListener('click', async () => {
-    try {
-      await apiRequest('PATCH', `/api/projects/${encodeURIComponent(ws.project.id)}`, {
-        grayscale: !ws.project.grayscale,
-      });
-      await actions.refreshWorkspace(activePage?.id);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
-  container.querySelector('[data-toggle-tone]')?.addEventListener('click', async () => {
-    try {
-      await apiRequest('PATCH', `/api/projects/${encodeURIComponent(ws.project.id)}`, {
-        screentone: !ws.project.screentone,
-      });
-      await actions.refreshWorkspace(activePage?.id);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
   container.querySelectorAll('[data-select-page]').forEach((btn) => {
     btn.addEventListener('click', () => actions.selectPage(btn.dataset.selectPage));
   });
@@ -1300,21 +1269,6 @@ function bindBoardEvents(
       const res = await apiRequest('POST', `/api/chapters/${encodeURIComponent(ch.id)}/pages`, {});
       await actions.refreshWorkspace(res.page.id);
       showToast('Nouvelle planche ajoutée.', 'success');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
-  container.querySelector('#btn-apply-template')?.addEventListener('click', async () => {
-    if (!activePage) return;
-    const tpl = container.querySelector('#board-template-select').value;
-    try {
-      await apiRequest('POST', `/api/pages/${encodeURIComponent(activePage.id)}/template`, {
-        templateId: tpl,
-        preserveScripts: true,
-      });
-      await actions.refreshWorkspace(activePage.id);
-      showToast('Gabarit appliqué à la planche.', 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }

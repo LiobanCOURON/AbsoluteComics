@@ -820,10 +820,6 @@ button {
   flex-shrink: 0;
 }
 
-#board-template-select {
-  max-width: 215px;
-}
-
 /* 4-Column Sketchbook Studio matching attached mockup */
 .studio-4col {
   flex: 1;

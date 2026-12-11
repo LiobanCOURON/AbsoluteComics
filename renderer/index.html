@@ -3,14 +3,51 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Absolute Comics</title>
+  <title>Absolute Comics — Studio de création séquentielle</title>
+  <meta name="description" content="Studio autonome de création et d'édition de BD, comics, mangas et webtoons, assisté par IA locale." />
+  <meta property="og:title" content="Absolute Comics" />
+  <meta property="og:description" content="Création et mise en page de bandes dessinées, comics, mangas et webtoons." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <main class="workspace" aria-label="Absolute Comics">
-    <h1>Absolute Comics</h1>
-    <p class="empty-state">Nouveau projet — l'espace de création est vide pour le moment.</p>
-  </main>
-  <script src="renderer.js"></script>
+  <div class="app-shell">
+    <header class="topbar" aria-label="Navigation principale">
+      <a href="#projects" class="brand-lockup" data-nav="projects">
+        <svg class="brand-icon" viewBox="0 0 28 28" width="26" height="26" fill="none" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="22" rx="2" fill="#fcf9f2" stroke="#272420" stroke-width="1.8" />
+          <path d="M8 9h8M8 13h6" stroke="#78716c" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M23 7l-9 9-1.5 4.5 4.5-1.5 9-9-3-3z" fill="#fcf9f2" stroke="#272420" stroke-width="1.6" stroke-linejoin="round" />
+        </svg>
+        <span class="brand-wordmark">AbsoluteComics</span>
+      </a>
+
+      <nav class="topbar-nav" aria-label="Sections du studio">
+        <button type="button" class="nav-link" data-nav="projects">Projets</button>
+        <button type="button" class="nav-link" data-nav="script">Scénario</button>
+        <button type="button" class="nav-link" data-nav="board">Planche</button>
+        <button type="button" class="nav-link" data-nav="library">Bibliothèque</button>
+        <button type="button" class="nav-link" data-nav="export">Export</button>
+      </nav>
+
+      <div class="topbar-actions" id="topbar-actions">
+        <button type="button" id="btn-toggle-ink" class="btn btn-tool btn-sm" hidden aria-pressed="false" title="Basculer le rendu encre noir et blanc">Encre</button>
+        <button type="button" id="btn-toggle-tone" class="btn btn-tool btn-sm" hidden aria-pressed="false" title="Basculer les trames halftone">Trame</button>
+        <button type="button" id="btn-open-generator" class="btn btn-generator btn-sm">Générateur</button>
+        <button type="button" id="btn-new-project" class="btn btn-primary btn-sm">Nouveau projet</button>
+      </div>
+    </header>
+
+    <main id="app-main" class="app-main" aria-live="polite">
+      <div class="loading-state">Chargement de l’atelier…</div>
+    </main>
+  </div>
+
+  <div id="modal-root" class="modal-backdrop" hidden></div>
+  <div id="toast-root" class="toast-region" aria-live="polite"></div>
+
+  <script type="module" src="renderer.js"></script>
 </body>
 </html>

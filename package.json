@@ -22,6 +22,9 @@
       "main.js",
       "preload.js",
       "renderer/**/*",
+      "shared/**/*",
+      "storage/**/*",
+      "seed-assets/**/*",
       "package.json"
     ],
     "directories": {

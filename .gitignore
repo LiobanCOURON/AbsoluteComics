@@ -10,3 +10,5 @@ Thumbs.db
 
 # Données locales de l'application (jamais versionnées)
 data/
+images/
+.playwright-cli/

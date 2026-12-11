@@ -1,0 +1,186 @@
+import { DEFAULT_COMFY_WORKFLOW } from '/shared/comfy-math.mjs';
+import { apiRequest } from '../api.js';
+import { escapeHtml, openModal, showToast } from '../ui-helpers.js';
+
+export async function openAiSettingsModal() {
+  let settings;
+  try {
+    const res = await apiRequest('GET', '/api/settings');
+    settings = res.settings;
+  } catch (err) {
+    showToast(err.message, 'error');
+    return;
+  }
+
+  const workflowPretty = JSON.stringify(
+    settings.comfyui?.workflow || DEFAULT_COMFY_WORKFLOW,
+    null,
+    2
+  );
+
+  openModal({
+    title: 'Paramètres IA locaux (LLM et ComfyUI)',
+    bodyHtml: `
+      <form id="ai-settings-form" style="display:flex;flex-direction:column;gap:18px;">
+        <section class="inspector-group">
+          <h3 class="inspector-title">Serveur LLM compatible OpenAI</h3>
+          <div class="grid-2">
+            <div class="field">
+              <label for="llm-endpoint">URL de base (Ollama, LM Studio, llama.cpp)</label>
+              <input id="llm-endpoint" class="input" type="url" required value="${escapeHtml(settings.llm?.endpoint || 'http://localhost:11434/v1')}" />
+            </div>
+            <div class="field">
+              <label for="llm-model">Nom du modèle</label>
+              <input id="llm-model" class="input" type="text" required value="${escapeHtml(settings.llm?.model || 'llama3.1:8b')}" />
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="llm-apikey">Clé API (optionnelle en local)</label>
+              <input id="llm-apikey" class="input" type="password" value="${escapeHtml(settings.llm?.apiKey || '')}" placeholder="Laisser vide pour Ollama / llama.cpp" />
+            </div>
+            <div class="field">
+              <label for="llm-temp">Température</label>
+              <input id="llm-temp" class="input tabular" type="number" step="0.1" min="0" max="2" value="${escapeHtml(settings.llm?.temperature ?? 0.7)}" />
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button type="button" id="btn-test-llm" class="btn btn-sm">Tester la connexion LLM</button>
+            <div id="llm-models-list" class="meta-line"></div>
+          </div>
+          <div id="llm-test-status" class="status-banner" hidden></div>
+        </section>
+
+        <section class="inspector-group">
+          <h3 class="inspector-title">Génération d'images ComfyUI</h3>
+          <div class="grid-2">
+            <div class="field">
+              <label for="comfy-endpoint">URL du serveur ComfyUI</label>
+              <input id="comfy-endpoint" class="input" type="url" required value="${escapeHtml(settings.comfyui?.endpoint || 'http://127.0.0.1:8188')}" />
+            </div>
+            <div class="field">
+              <label for="comfy-res">Résolution de référence (base carrée)</label>
+              <select id="comfy-res" class="select tabular">
+                <option value="768" ${Number(settings.comfyui?.baseResolution) === 768 ? 'selected' : ''}>768 px (SD 1.5 / rapide)</option>
+                <option value="1024" ${Number(settings.comfyui?.baseResolution || 1024) === 1024 ? 'selected' : ''}>1024 px (SDXL / Flux standard)</option>
+                <option value="1280" ${Number(settings.comfyui?.baseResolution) === 1280 ? 'selected' : ''}>1280 px (Haute définition)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="comfy-negative">Prompt négatif par défaut</label>
+            <input id="comfy-negative" class="input" type="text" value="${escapeHtml(settings.comfyui?.negativePrompt || '')}" />
+          </div>
+          <div class="field">
+            <label for="comfy-workflow">Workflow JSON API (variables : %prompt%, %negative%, %width%, %height%, %seed%)</label>
+            <textarea id="comfy-workflow" class="textarea tabular" rows="7">${escapeHtml(workflowPretty)}</textarea>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button type="button" id="btn-test-comfy" class="btn btn-sm">Tester ComfyUI</button>
+            <button type="button" id="btn-reset-workflow" class="btn btn-sm btn-ghost">Workflow par défaut</button>
+          </div>
+          <div id="comfy-test-status" class="status-banner" hidden></div>
+        </section>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" data-modal-cancel>Annuler</button>
+          <button type="submit" class="btn btn-primary">Enregistrer les paramètres</button>
+        </div>
+      </form>
+    `,
+    onMount(dialog, close) {
+      dialog.querySelector('[data-modal-cancel]')?.addEventListener('click', close);
+
+      const llmStatus = dialog.querySelector('#llm-test-status');
+      const comfyStatus = dialog.querySelector('#comfy-test-status');
+      const modelsList = dialog.querySelector('#llm-models-list');
+
+      dialog.querySelector('#btn-test-llm')?.addEventListener('click', async () => {
+        llmStatus.hidden = false;
+        llmStatus.className = 'status-banner';
+        llmStatus.textContent = 'Test de connexion au serveur LLM en cours…';
+        try {
+          const res = await apiRequest('POST', '/api/ai/llm/test', {
+            endpoint: dialog.querySelector('#llm-endpoint').value,
+            apiKey: dialog.querySelector('#llm-apikey').value,
+          });
+          llmStatus.className = `status-banner ${res.ok ? 'is-ok' : 'is-error'}`;
+          llmStatus.textContent = res.message;
+          if (res.ok && res.models?.length) {
+            modelsList.innerHTML = res.models
+              .slice(0, 5)
+              .map(
+                (m) =>
+                  `<button type="button" class="btn btn-sm" data-pick-model="${escapeHtml(m)}">${escapeHtml(m)}</button>`
+              )
+              .join('');
+            modelsList.querySelectorAll('[data-pick-model]').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                dialog.querySelector('#llm-model').value = btn.dataset.pickModel;
+              });
+            });
+          }
+        } catch (err) {
+          llmStatus.className = 'status-banner is-error';
+          llmStatus.textContent = err.message;
+        }
+      });
+
+      dialog.querySelector('#btn-test-comfy')?.addEventListener('click', async () => {
+        comfyStatus.hidden = false;
+        comfyStatus.className = 'status-banner';
+        comfyStatus.textContent = 'Vérification du serveur ComfyUI…';
+        try {
+          const res = await apiRequest('POST', '/api/ai/comfy/test', {
+            endpoint: dialog.querySelector('#comfy-endpoint').value,
+          });
+          comfyStatus.className = `status-banner ${res.ok ? 'is-ok' : 'is-error'}`;
+          comfyStatus.textContent = res.message;
+        } catch (err) {
+          comfyStatus.className = 'status-banner is-error';
+          comfyStatus.textContent = err.message;
+        }
+      });
+
+      dialog.querySelector('#btn-reset-workflow')?.addEventListener('click', () => {
+        dialog.querySelector('#comfy-workflow').value = JSON.stringify(
+          DEFAULT_COMFY_WORKFLOW,
+          null,
+          2
+        );
+      });
+
+      dialog.querySelector('#ai-settings-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        let parsedWorkflow;
+        try {
+          parsedWorkflow = JSON.parse(dialog.querySelector('#comfy-workflow').value);
+        } catch {
+          showToast('Le workflow ComfyUI doit être un JSON valide.', 'error');
+          return;
+        }
+
+        try {
+          await apiRequest('PUT', '/api/settings', {
+            llm: {
+              endpoint: dialog.querySelector('#llm-endpoint').value.trim(),
+              model: dialog.querySelector('#llm-model').value.trim(),
+              apiKey: dialog.querySelector('#llm-apikey').value,
+              temperature: Number(dialog.querySelector('#llm-temp').value) || 0.7,
+            },
+            comfyui: {
+              endpoint: dialog.querySelector('#comfy-endpoint').value.trim(),
+              baseResolution: Number(dialog.querySelector('#comfy-res').value) || 1024,
+              negativePrompt: dialog.querySelector('#comfy-negative').value,
+              workflow: parsedWorkflow,
+            },
+          });
+          showToast('Paramètres IA enregistrés.', 'success');
+          close();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+    },
+  });
+}

@@ -1,0 +1,2448 @@
+import { getFormatPreset, getLayoutTemplates } from '/shared/formats.mjs';
+import { computePanelComfyDimensions } from '/shared/comfy-math.mjs';
+import {
+  buildPanelSvgPathData,
+  computeAdjacentPanelsOnResize,
+  computeEdgeGeometry,
+  computeObliqueSiblingAdaptation,
+  findPanelAtPoint,
+  formatPolygonVertices,
+  hasNonDefaultShape,
+  parseEdgeCurves,
+  parsePolygonVertices,
+} from '/shared/panel-geometry.mjs';
+import { apiRequest, readFileAsBase64, resolveMediaUrl } from '../api.js';
+import { escapeHtml, showToast } from '../ui-helpers.js';
+import { openAiSettingsModal } from '../modals/ai-settings-modal.js';
+
+let activeContextMenuEl = null;
+let activeContextCleanup = null;
+
+function closeContextMenu() {
+  if (activeContextCleanup) {
+    activeContextCleanup();
+    activeContextCleanup = null;
+  }
+  if (activeContextMenuEl) {
+    activeContextMenuEl.remove();
+    activeContextMenuEl = null;
+  }
+}
+
+function openContextMenu(clientX, clientY, title, items) {
+  closeContextMenu();
+  const menu = document.createElement('div');
+  menu.className = 'ac-context-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', title || 'Menu contextuel');
+
+  if (title) {
+    const titleEl = document.createElement('div');
+    titleEl.className = 'ac-context-title';
+    titleEl.textContent = title;
+    menu.appendChild(titleEl);
+  }
+
+  for (const item of items) {
+    if (item.separator) {
+      const sep = document.createElement('div');
+      sep.className = 'ac-context-sep';
+      menu.appendChild(sep);
+      continue;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `ac-context-item ${item.danger ? 'is-danger' : ''}`;
+    btn.setAttribute('role', 'menuitem');
+    btn.textContent = item.label;
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      closeContextMenu();
+      await item.onSelect?.();
+    });
+    menu.appendChild(btn);
+  }
+
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, clientX));
+  const top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, clientY));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+
+  const onOutside = (e) => {
+    if (!menu.contains(e.target)) {
+      closeContextMenu();
+    }
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      closeContextMenu();
+    }
+  };
+
+  setTimeout(() => {
+    window.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKey);
+  }, 0);
+
+  activeContextMenuEl = menu;
+  activeContextCleanup = () => {
+    window.removeEventListener('mousedown', onOutside);
+    window.removeEventListener('keydown', onKey);
+  };
+}
+
+function renderBubbleSvgShape(bubble, bw, bh, txRel, tyRel) {
+  if (bubble.type === 'caption') {
+    return `<rect x="1.5" y="1.5" width="${Math.max(4, bw - 3)}" height="${Math.max(4, bh - 3)}" fill="#fffdf8" stroke="#18181b" stroke-width="2" />`;
+  }
+
+  if (bubble.type === 'thought') {
+    const cx = bw / 2;
+    const cy = bh / 2;
+    const dx = txRel - cx;
+    const dy = tyRel - cy;
+    const d1x = cx + dx * 0.68;
+    const d1y = cy + dy * 0.68;
+    const d2x = cx + dx * 0.86;
+    const d2y = cy + dy * 0.86;
+
+    const bumps = 10;
+    let d = '';
+    for (let i = 0; i < bumps; i += 1) {
+      const a0 = (i / bumps) * Math.PI * 2;
+      const a1 = ((i + 0.5) / bumps) * Math.PI * 2;
+      const a2 = ((i + 1) / bumps) * Math.PI * 2;
+      const x0 = cx + Math.cos(a0) * (bw * 0.47);
+      const y0 = cy + Math.sin(a0) * (bh * 0.47);
+      const x1 = cx + Math.cos(a1) * (bw * 0.55);
+      const y1 = cy + Math.sin(a1) * (bh * 0.56);
+      const x2 = cx + Math.cos(a2) * (bw * 0.47);
+      const y2 = cy + Math.sin(a2) * (bh * 0.47);
+      if (i === 0) d += `M ${x0.toFixed(1)} ${y0.toFixed(1)} `;
+      d += `Q ${x1.toFixed(1)} ${y1.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)} `;
+    }
+    d += 'Z';
+    return `
+      <circle cx="${d1x.toFixed(1)}" cy="${d1y.toFixed(1)}" r="5" fill="#ffffff" stroke="#18181b" stroke-width="2" />
+      <circle cx="${d2x.toFixed(1)}" cy="${d2y.toFixed(1)}" r="3.2" fill="#ffffff" stroke="#18181b" stroke-width="1.8" />
+      <path d="${d}" fill="#ffffff" stroke="#18181b" stroke-width="2" />
+    `;
+  }
+
+  if (bubble.type === 'shout') {
+    const cx = bw / 2;
+    const cy = bh / 2;
+    const spikes = 14;
+    const pts = [];
+    for (let i = 0; i < spikes * 2; i += 1) {
+      const a = (i / (spikes * 2)) * Math.PI * 2;
+      const rx = i % 2 === 0 ? bw * 0.54 : bw * 0.41;
+      const ry = i % 2 === 0 ? bh * 0.56 : bh * 0.41;
+      pts.push(`${(cx + Math.cos(a) * rx).toFixed(1)},${(cy + Math.sin(a) * ry).toFixed(1)}`);
+    }
+    return `<polygon points="${pts.join(' ')}" fill="#ffffff" stroke="#18181b" stroke-width="2.2" stroke-linejoin="round" />`;
+  }
+
+  // Standard speech or dashed whisper oval + straight or curved tail
+  const cx = bw / 2;
+  const cy = bh / 2;
+  const angle = Math.atan2(tyRel - cy, txRel - cx);
+  const spread = 0.25;
+  const b1x = cx + Math.cos(angle - spread) * (bw * 0.4);
+  const b1y = cy + Math.sin(angle - spread) * (bh * 0.4);
+  const b2x = cx + Math.cos(angle + spread) * (bw * 0.4);
+  const b2y = cy + Math.sin(angle + spread) * (bh * 0.4);
+  const dashAttr = bubble.type === 'whisper' ? 'stroke-dasharray="5,4"' : '';
+
+  const isCurved = bubble.tailStyle === 'curved';
+  const perpX = -(tyRel - cy) * 0.22;
+  const perpY = (txRel - cx) * 0.22;
+  const c1x = (b1x + txRel) / 2 + perpX;
+  const c1y = (b1y + tyRel) / 2 + perpY;
+  const c2x = (b2x + txRel) / 2 + perpX * 0.55;
+  const c2y = (b2y + tyRel) / 2 + perpY * 0.55;
+
+  const tailD = isCurved
+    ? `M ${b1x.toFixed(1)} ${b1y.toFixed(1)} Q ${c1x.toFixed(1)} ${c1y.toFixed(1)} ${txRel.toFixed(1)} ${tyRel.toFixed(1)} Q ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${b2x.toFixed(1)} ${b2y.toFixed(1)} Z`
+    : `M ${b1x.toFixed(1)} ${b1y.toFixed(1)} L ${txRel.toFixed(1)} ${tyRel.toFixed(1)} L ${b2x.toFixed(1)} ${b2y.toFixed(1)} Z`;
+
+  return `
+    <path d="${tailD}" fill="#ffffff" stroke="#18181b" stroke-width="2.2" stroke-linejoin="round" ${dashAttr} />
+    <ellipse cx="${cx}" cy="${cy}" rx="${bw * 0.485}" ry="${bh * 0.485}" fill="#ffffff" stroke="#18181b" stroke-width="2.2" ${dashAttr} />
+    <path d="${tailD}" fill="#ffffff" />
+    <ellipse cx="${cx}" cy="${cy}" rx="${Math.max(4, bw * 0.47)}" ry="${Math.max(4, bh * 0.47)}" fill="#ffffff" />
+  `;
+}
+
+function renderBubblePaletteIcons() {
+  const items = [
+    {
+      type: 'speech',
+      label: 'Dialogue',
+      svg: `<svg viewBox="0 0 80 54" width="66" height="44" aria-hidden="true">
+        <path d="M22 40 L16 50 L32 42" fill="#ffffff" stroke="#272420" stroke-width="2" stroke-linejoin="round"/>
+        <ellipse cx="40" cy="24" rx="28" ry="18" fill="#ffffff" stroke="#272420" stroke-width="2"/>
+        <path d="M23 39 L17 48 L33 41" fill="#ffffff"/>
+        <ellipse cx="40" cy="24" rx="26.5" ry="16.5" fill="#ffffff"/>
+      </svg>`,
+    },
+    {
+      type: 'thought',
+      label: 'Pensée',
+      svg: `<svg viewBox="0 0 80 58" width="66" height="48" aria-hidden="true">
+        <path d="M24 36 C14 36 10 27 16 20 C14 12 24 7 33 11 C39 5 52 7 55 15 C64 15 69 24 63 32 C66 40 55 44 47 40 C41 44 29 43 24 36 Z" fill="#ffffff" stroke="#272420" stroke-width="2" stroke-linejoin="round"/>
+        <circle cx="57" cy="46" r="3.6" fill="#ffffff" stroke="#272420" stroke-width="1.8"/>
+        <circle cx="64" cy="52" r="2.2" fill="#ffffff" stroke="#272420" stroke-width="1.6"/>
+      </svg>`,
+    },
+    {
+      type: 'shout',
+      label: 'Cri / Éclat',
+      svg: `<svg viewBox="0 0 80 56" width="66" height="46" aria-hidden="true">
+        <polygon points="40,4 47,16 61,8 57,21 72,22 60,31 70,43 54,40 50,52 40,42 29,51 27,39 11,43 21,31 9,22 24,20 20,8 34,16" fill="#ffffff" stroke="#272420" stroke-width="2" stroke-linejoin="round"/>
+      </svg>`,
+    },
+    {
+      type: 'whisper',
+      label: 'Murmure',
+      svg: `<svg viewBox="0 0 80 54" width="66" height="44" aria-hidden="true">
+        <path d="M46 40 L54 49 L58 38" fill="#ffffff" stroke="#5c554c" stroke-width="1.8" stroke-dasharray="3.5,3" stroke-linejoin="round"/>
+        <ellipse cx="40" cy="24" rx="28" ry="18" fill="#ffffff" stroke="#5c554c" stroke-width="1.8" stroke-dasharray="4,3"/>
+        <ellipse cx="40" cy="24" rx="26.5" ry="16.5" fill="#ffffff"/>
+      </svg>`,
+    },
+    {
+      type: 'caption',
+      label: 'Cartouche',
+      svg: `<svg viewBox="0 0 80 46" width="66" height="38" aria-hidden="true">
+        <rect x="8" y="9" width="64" height="28" rx="2" fill="#fffdf8" stroke="#272420" stroke-width="2"/>
+        <line x1="16" y1="19" x2="64" y2="19" stroke="#7d756b" stroke-width="1.6" stroke-linecap="round"/>
+        <line x1="16" y1="27" x2="50" y2="27" stroke="#7d756b" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>`,
+    },
+  ];
+
+  return items
+    .map(
+      (item) => `
+      <button
+        type="button"
+        class="bubble-palette-btn"
+        draggable="true"
+        data-bubble-template="${item.type}"
+        title="Cliquer ou glisser dans n'importe quelle case : ${item.label}"
+      >
+        ${item.svg}
+        <span class="bubble-palette-label">${item.label}</span>
+      </button>
+    `
+    )
+    .join('');
+}
+
+export function renderBoardView(container, state, actions) {
+  closeContextMenu();
+
+  const ws = state.workspace;
+  if (!ws) {
+    container.innerHTML = `<div class="empty-state-box"><p>Sélectionnez d’abord un projet.</p></div>`;
+    return;
+  }
+
+  const preset = getFormatPreset(ws.project.format);
+  const templates = getLayoutTemplates(ws.project.format);
+  const activePage = ws.pages.find((p) => p.id === state.activePageId) || ws.pages[0];
+  const pagePanels = activePage
+    ? ws.panels.filter((p) => p.pageId === activePage.id).sort((a, b) => a.sortOrder - b.sortOrder)
+    : [];
+  const pageBubbles = activePage ? ws.bubbles.filter((b) => b.pageId === activePage.id) : [];
+
+  const selectedPanel = pagePanels.find((p) => p.id === state.selectedPanelId) || null;
+  const selectedBubble = pageBubbles.find((b) => b.id === state.selectedBubbleId) || null;
+  const docks = state.docks || { media: true, bubbles: true, chat: true };
+  const mediaTab = state.mediaTab || 'all';
+  const rightTab = state.rightTab || 'chat';
+  const boardMode = state.boardMode || 'resize';
+  const fixedGap = state.fixedGap !== false;
+
+  const zoom = state.boardZoom || 0.3;
+  const sheetW = Math.round((activePage?.pageWidth || 1654) * zoom);
+  const sheetH = Math.round((activePage?.pageHeight || 2339) * zoom);
+  const marginPx = Math.round((activePage?.margin || 48) * zoom);
+  const contentW = Math.max(80, sheetW - marginPx * 2);
+  const contentH = Math.max(80, sheetH - marginPx * 2);
+
+  const dirText =
+    ws.project.readingDirection === 'rtl'
+      ? 'Droite → Gauche (Manga)'
+      : ws.project.readingDirection === 'ttb'
+      ? 'Défilement Webtoon'
+      : 'Gauche → Droite';
+
+  const pageTabsHtml = ws.pages
+    .map((pg) => {
+      const label =
+        ws.project.format === 'webtoon'
+          ? `Épisode ${String(pg.pageNumber).padStart(2, '0')}`
+          : `Planche ${String(pg.pageNumber).padStart(2, '0')}`;
+      return `
+        <button
+          type="button"
+          class="page-tab-btn ${activePage?.id === pg.id ? 'is-active' : ''}"
+          data-select-page="${escapeHtml(pg.id)}"
+          title="${escapeHtml(pg.title)}"
+        >
+          ${label}
+        </button>
+      `;
+    })
+    .join('');
+
+  const filteredMedia =
+    mediaTab === 'all' ? ws.mediaAssets : ws.mediaAssets.filter((m) => m.category === mediaTab);
+
+  const mediaCardsHtml =
+    filteredMedia.length > 0
+      ? filteredMedia
+          .map(
+            (m) => `
+          <button
+            type="button"
+            class="media-dock-card"
+            draggable="true"
+            data-media-card="${escapeHtml(m.id)}"
+            title="Glisser vers une case, cliquer pour assigner, ou clic droit pour éditer avec IA"
+          >
+            <div class="media-dock-thumb">
+              <img src="${escapeHtml(resolveMediaUrl(m.relativePath))}" alt="${escapeHtml(m.title)}" />
+            </div>
+            <div class="media-dock-info">
+              <span class="media-dock-title">${escapeHtml(m.title)}</span>
+              <span class="media-dock-sub">${escapeHtml(m.prompt || m.relativePath)}</span>
+            </div>
+          </button>
+        `
+          )
+          .join('')
+      : `<div class="empty-state-box" style="padding:18px 12px;font-size:12px;">
+          <p style="margin:0;">Aucun média dans cet onglet. Cliquez sur + pour importer.</p>
+         </div>`;
+
+  const clipDefsHtml = pagePanels
+    .map((p) => {
+      const verts = parsePolygonVertices(p.clipPolygon);
+      const curves = parseEdgeCurves(p.edgeCurves, verts.length);
+      const path01 = buildPanelSvgPathData(verts, curves, 1, 1);
+      return `<clipPath id="clip-${escapeHtml(p.id)}" clipPathUnits="objectBoundingBox"><path id="clip-path-${escapeHtml(p.id)}" d="${path01}" /></clipPath>`;
+    })
+    .join('');
+
+  const panelsDom = pagePanels
+    .map((p) => {
+      const isSelected = selectedPanel?.id === p.id;
+      const imgUrl = p.mediaPath ? resolveMediaUrl(p.mediaPath) : '';
+      const nonDefault = hasNonDefaultShape(p);
+      const verts = parsePolygonVertices(p.clipPolygon);
+      const curves = parseEdgeCurves(p.edgeCurves, verts.length);
+      const path100 = buildPanelSvgPathData(verts, curves, 100, 100);
+      const borderPx = Math.max(1.8, (p.borderWidth || 2.5) * zoom * 1.45);
+      const isBottomRightTriangle =
+        p.clipPolygon && !String(p.clipPolygon).trim().startsWith('0 0');
+
+      const classes = [
+        'board-panel',
+        isSelected ? 'is-selected' : '',
+        boardMode === 'move' ? 'is-move-mode' : '',
+        ws.project.grayscale ? 'is-grayscale' : '',
+        ws.project.screentone ? 'is-screentone' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const objPos = `${50 + (p.imageOffsetX || 0) / 2}% ${50 + (p.imageOffsetY || 0) / 2}%`;
+      const imgStyle = `object-fit:${p.imageFit || 'cover'};object-position:${objPos};transform:scale(${p.imageZoom || 1});`;
+      const surfaceStyle = nonDefault
+        ? `clip-path:url(#clip-${escapeHtml(p.id)});`
+        : `border:${borderPx}px solid #18181b;border-radius:${p.borderRadius || 2}px;`;
+
+      const tagPositionStyle = isBottomRightTriangle
+        ? 'top:auto;left:auto;bottom:6px;right:6px;'
+        : '';
+
+      const isTopLeftTriangle =
+        p.clipPolygon && String(p.clipPolygon).trim().startsWith('0 0');
+      const emptyAlignStyle = isTopLeftTriangle
+        ? 'align-items:flex-start;justify-content:flex-start;text-align:left;padding:28px 34% 10px 10px;'
+        : isBottomRightTriangle
+        ? 'align-items:flex-end;justify-content:flex-end;text-align:right;padding:10px 10px 26px 34%;'
+        : '';
+
+      const vertexHandlesHtml =
+        boardMode === 'resize'
+          ? verts
+              .map(([vx, vy], idx) => {
+                const isOuterCorner =
+                  !p.clipPolygon && (vx === 0 || vx === 100) && (vy === 0 || vy === 100);
+                const leftExpr = isOuterCorner ? `calc(${vx}% + ${vx < 50 ? 8 : -8}px)` : `${vx}%`;
+                const topExpr = isOuterCorner ? `calc(${vy}% + ${vy < 50 ? 8 : -8}px)` : `${vy}%`;
+                return `<div class="handle-vertex" data-vertex-panel="${escapeHtml(p.id)}" data-vertex-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Déplacer le sommet (bords obliques)" aria-label="Sommet oblique ${idx + 1}"></div>`;
+              })
+              .join('')
+          : '';
+
+      const curveHandlesHtml =
+        boardMode === 'resize'
+          ? verts
+              .map((_, idx) => {
+                const p0 = verts[idx];
+                const p1 = verts[(idx + 1) % verts.length];
+                const g = computeEdgeGeometry(p0, p1, curves[idx], 1, 1);
+                const isNearFlat = Math.abs(curves[idx]) < 0.2 && !p.clipPolygon;
+                const leftExpr = isNearFlat
+                  ? `calc(${g.hx}% + ${(-g.nx * 9).toFixed(1)}px)`
+                  : `${g.hx}%`;
+                const topExpr = isNearFlat
+                  ? `calc(${g.hy}% + ${(-g.ny * 9).toFixed(1)}px)`
+                  : `${g.hy}%`;
+                return `<div class="handle-curve" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour incurver ce bord" aria-label="Courbure bord ${idx + 1}"></div>`;
+              })
+              .join('')
+          : '';
+
+      const anchorLabel =
+        p.mediaId && p.mediaAnchor && p.mediaAnchor !== 'free'
+          ? `<span class="panel-lock-tag">${p.mediaAnchor === 'center' ? 'Média centré' : 'Média fixé'}</span>`
+          : '';
+
+      return `
+        <div
+          class="${classes}"
+          data-panel-id="${escapeHtml(p.id)}"
+          style="left:${p.x}%;top:${p.y}%;width:${p.w}%;height:${p.h}%;${nonDefault ? 'pointer-events:none;' : ''}${isSelected ? 'z-index:6;' : ''}"
+        >
+          <div
+            class="board-panel-surface"
+            data-panel-surface="${escapeHtml(p.id)}"
+            style="${surfaceStyle}pointer-events:auto;"
+            tabindex="0"
+            role="button"
+            aria-label="Case ${p.sortOrder}"
+          >
+            <span
+              class="panel-order-tag ${ws.project.readingDirection === 'rtl' && !isBottomRightTriangle ? 'is-rtl' : ''}"
+              style="${tagPositionStyle}"
+            >${p.sortOrder}</span>
+            ${
+              imgUrl
+                ? `<img class="board-panel-media" src="${escapeHtml(imgUrl)}" alt="Case ${p.sortOrder}" style="${imgStyle}" />`
+                : `<div class="board-panel-empty" style="${emptyAlignStyle}">
+                    <strong>Case ${p.sortOrder}</strong>
+                    <span>${escapeHtml(p.scriptText ? p.scriptText.slice(0, 62) : 'Glisser un média ou clic droit')}</span>
+                   </div>`
+            }
+            ${anchorLabel}
+            <svg class="board-panel-outline-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" ${nonDefault ? '' : 'hidden'}>
+              <path data-outline-path="${escapeHtml(p.id)}" d="${path100}" fill="none" stroke="#18181b" stroke-width="${borderPx}" vector-effect="non-scaling-stroke" stroke-linejoin="round" />
+            </svg>
+          </div>
+          ${
+            isSelected
+              ? `
+                <div class="panel-selection-box">
+                  <div class="panel-floating-bar">
+                    <button type="button" data-split-panel="vertical" title="Scinder verticalement">Scinder</button>
+                    <button type="button" data-split-panel="horizontal" title="Scinder horizontalement">Horiz.</button>
+                    <button type="button" data-split-panel="diagonal" title="Scinder en diagonale">Diagonale</button>
+                    <button type="button" data-inspect-panel="${escapeHtml(p.id)}" title="Ouvrir l'inspecteur">Inspecter</button>
+                    <button type="button" data-quick-delete-panel="${escapeHtml(p.id)}" style="color:var(--danger);" title="Supprimer la case">Supprimer</button>
+                  </div>
+                  ${
+                    boardMode === 'resize'
+                      ? `
+                        <div class="handle-sq handle-nw" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="nw" aria-label="Redimensionner haut gauche"></div>
+                        <div class="handle-sq handle-n" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="n" aria-label="Redimensionner haut"></div>
+                        <div class="handle-sq handle-ne" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="ne" aria-label="Redimensionner haut droit"></div>
+                        <div class="handle-sq handle-e" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="e" aria-label="Redimensionner droite"></div>
+                        <div class="handle-sq handle-se" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="se" aria-label="Redimensionner bas droit"></div>
+                        <div class="handle-sq handle-s" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="s" aria-label="Redimensionner bas"></div>
+                        <div class="handle-sq handle-sw" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="sw" aria-label="Redimensionner bas gauche"></div>
+                        <div class="handle-sq handle-w" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="w" aria-label="Redimensionner gauche"></div>
+                        ${vertexHandlesHtml}
+                        ${curveHandlesHtml}
+                      `
+                      : ''
+                  }
+                </div>
+              `
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
+
+  const bubblesDom = pageBubbles
+    .map((b) => {
+      const isSelected = selectedBubble?.id === b.id;
+      const bw = (b.w / 100) * contentW;
+      const bh = (b.h / 100) * contentH;
+      const bx = (b.x / 100) * contentW;
+      const by = (b.y / 100) * contentH;
+      const txRel = (b.tailX / 100) * contentW - bx;
+      const tyRel = (b.tailY / 100) * contentH - by;
+      const fontSizePx = Math.max(9, Math.round((b.fontSize || 15) * (sheetW / 820)));
+
+      return `
+        <div
+          class="bubble-node ${isSelected ? 'is-selected' : ''} ${b.positionLocked ? 'is-locked' : ''}"
+          data-bubble-id="${escapeHtml(b.id)}"
+          style="left:${b.x}%;top:${b.y}%;width:${b.w}%;height:${b.h}%;${b.positionLocked ? 'cursor:default;' : ''}"
+          tabindex="0"
+          role="button"
+          aria-label="Bulle : ${escapeHtml(b.text.slice(0, 32))}"
+        >
+          <svg class="bubble-svg-layer" viewBox="0 0 ${Math.max(10, bw)} ${Math.max(10, bh)}" preserveAspectRatio="none">
+            ${renderBubbleSvgShape(b, Math.max(10, bw), Math.max(10, bh), txRel, tyRel)}
+          </svg>
+          <div class="bubble-text" style="position:relative;z-index:2;font-size:${fontSizePx}px;text-align:${escapeHtml(b.align || 'center')};">
+            ${escapeHtml(b.text)}
+          </div>
+          ${b.positionLocked ? `<span class="bubble-lock-tag">Fixe</span>` : ''}
+          ${isSelected ? `<div class="resize-handle" data-resize-bubble="${escapeHtml(b.id)}" title="Redimensionner la bulle"></div>` : ''}
+        </div>
+        ${
+          isSelected && b.type !== 'caption'
+            ? `<div class="tail-handle" data-tail-bubble="${escapeHtml(b.id)}" style="left:${b.tailX}%;top:${b.tailY}%;" title="Orienter le pointeur de bulle"></div>`
+            : ''
+        }
+      `;
+    })
+    .join('');
+
+  const restoreButtons = [
+    !docks.media ? `<button type="button" class="btn btn-sm" data-open-dock="media">+ Media</button>` : '',
+    !docks.bubbles ? `<button type="button" class="btn btn-sm" data-open-dock="bubbles">+ Bulles</button>` : '',
+    !docks.chat ? `<button type="button" class="btn btn-sm" data-open-dock="chat">+ Chat</button>` : '',
+  ]
+    .filter(Boolean)
+    .join('');
+
+  container.innerHTML = `
+    <div class="board-page-bar">
+      <div class="page-tabs-row" role="tablist" aria-label="Planches du projet">
+        ${pageTabsHtml}
+        <button type="button" class="page-tab-add" id="btn-board-add-page" title="Ajouter une planche" aria-label="Ajouter une planche">+</button>
+      </div>
+
+      <div class="board-tools-row">
+        <div class="segmented" role="group" aria-label="Mode d'édition de la planche">
+          <button type="button" class="${boardMode === 'resize' ? 'is-active' : ''}" data-board-mode="resize" title="Redimensionner les cases, bords obliques et courbures">Redimensionner</button>
+          <button type="button" class="${boardMode === 'move' ? 'is-active' : ''}" data-board-mode="move" title="Déplacer les médias à l'intérieur des cases">Déplacer</button>
+        </div>
+        <label class="toolbar-checkbox" title="Les cases adjacentes s'adaptent automatiquement au redimensionnement">
+          <input type="checkbox" id="chk-fixed-gap" ${fixedGap ? 'checked' : ''} />
+          Ecart inter-case fixé
+        </label>
+        <select id="board-template-select" class="select" style="width:auto;" aria-label="Gabarit de grille">
+          ${templates
+            .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.label)}</option>`)
+            .join('')}
+        </select>
+        <button type="button" class="btn btn-sm" id="btn-apply-template">Appliquer gabarit</button>
+        <button type="button" class="btn btn-sm" id="btn-add-panel">+ Case</button>
+        <select id="board-zoom-select" class="select tabular" style="width:auto;" aria-label="Zoom de la planche">
+          <option value="0.3" ${zoom === 0.3 ? 'selected' : ''}>30%</option>
+          <option value="0.42" ${zoom === 0.42 ? 'selected' : ''}>42%</option>
+          <option value="0.55" ${zoom === 0.55 ? 'selected' : ''}>55%</option>
+          <option value="0.72" ${zoom === 0.72 ? 'selected' : ''}>72%</option>
+        </select>
+        ${restoreButtons}
+      </div>
+    </div>
+
+    <div class="studio-4col">
+      ${
+        docks.media
+          ? `
+            <aside class="dock-panel dock-media" aria-label="Médiathèque rapide">
+              <div class="dock-header">
+                <h2 class="dock-title">MEDIA</h2>
+                <div style="display:flex;align-items:center;gap:4px;">
+                  <label class="icon-btn" for="dock-media-upload" title="Importer un média" aria-label="Importer un média">+</label>
+                  <input id="dock-media-upload" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                  <button type="button" class="icon-btn" data-close-dock="media" aria-label="Fermer le panneau Média">×</button>
+                </div>
+              </div>
+              <div class="dock-subtabs" role="tablist" aria-label="Catégories de médias">
+                <button type="button" class="dock-subtab ${mediaTab === 'all' ? 'is-active' : ''}" data-media-tab="all">Tout</button>
+                <button type="button" class="dock-subtab ${mediaTab === 'character' ? 'is-active' : ''}" data-media-tab="character">Personnages</button>
+                <button type="button" class="dock-subtab ${mediaTab === 'background' ? 'is-active' : ''}" data-media-tab="background">Décors</button>
+                <button type="button" class="dock-subtab ${mediaTab === 'prop' ? 'is-active' : ''}" data-media-tab="prop">Props</button>
+                <button type="button" class="dock-subtab ${mediaTab === 'style' ? 'is-active' : ''}" data-media-tab="style">Styles</button>
+              </div>
+              <div class="dock-scroll">
+                ${mediaCardsHtml}
+              </div>
+            </aside>
+          `
+          : ''
+      }
+
+      <section class="drafting-desk" id="drafting-desk" aria-label="Planche de travail">
+        ${
+          activePage
+            ? `
+              <div class="desk-caption">
+                <strong>${escapeHtml(activePage.title)}</strong>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span class="tabular">${activePage.pageWidth}×${activePage.pageHeight}</span>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span>${escapeHtml(preset.shortLabel)} (${escapeHtml(dirText)})</span>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span>Mode : <strong>${boardMode === 'move' ? 'Déplacer média' : 'Redimensionner & Courber'}</strong></span>
+              </div>
+
+              <div
+                class="bristol-sheet"
+                id="bristol-sheet"
+                data-testid="bristol-sheet"
+                style="width:${sheetW}px;height:${sheetH}px;"
+              >
+                <div class="bristol-margin-guide" style="left:${marginPx}px;top:${marginPx}px;width:${contentW}px;height:${contentH}px;"></div>
+                <div class="bristol-content-frame" id="bristol-content-frame" style="left:${marginPx}px;top:${marginPx}px;width:${contentW}px;height:${contentH}px;">
+                  <svg id="board-clip-defs" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none;" aria-hidden="true">
+                    <defs>${clipDefsHtml}</defs>
+                  </svg>
+                  ${panelsDom}
+                  <div class="bubble-layer">${bubblesDom}</div>
+                </div>
+              </div>
+            `
+            : `<div class="empty-state-box"><p>Aucune planche sélectionnée.</p></div>`
+        }
+      </section>
+
+      ${
+        docks.bubbles
+          ? `
+            <aside class="dock-panel dock-bubbles" aria-label="Palette de bulles">
+              <div class="dock-header">
+                <h2 class="dock-title">BULLES</h2>
+                <button type="button" class="icon-btn" data-close-dock="bubbles" aria-label="Fermer le panneau Bulles">×</button>
+              </div>
+              <div class="dock-scroll">
+                ${renderBubblePaletteIcons()}
+              </div>
+            </aside>
+          `
+          : ''
+      }
+
+      ${
+        docks.chat
+          ? `
+            <aside class="dock-panel dock-chat" aria-label="Chat IA et Inspecteur">
+              <div class="dock-header">
+                <div class="segmented" role="tablist" aria-label="Panneau droit">
+                  <button type="button" class="${rightTab === 'chat' ? 'is-active' : ''}" data-right-tab="chat">Chat IA</button>
+                  <button type="button" class="${rightTab === 'inspector' ? 'is-active' : ''}" data-right-tab="inspector">Inspecteur</button>
+                </div>
+                <button type="button" class="icon-btn" data-close-dock="chat" aria-label="Fermer le panneau droit">×</button>
+              </div>
+              ${
+                rightTab === 'chat'
+                  ? renderChatDockHtml(ws, pagePanels, selectedPanel, state)
+                  : `<div class="dock-scroll">${renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels)}</div>`
+              }
+            </aside>
+          `
+          : ''
+      }
+    </div>
+  `;
+
+  bindBoardEvents(
+    container,
+    state,
+    ws,
+    activePage,
+    pagePanels,
+    pageBubbles,
+    selectedPanel,
+    selectedBubble,
+    contentW,
+    contentH,
+    actions
+  );
+}
+
+function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
+  const targetPanel = selectedPanel || pagePanels[0] || null;
+  const messages = ws.chatMessages || [];
+  const contextMedia = state.chatContextMediaId
+    ? ws.mediaAssets.find((m) => m.id === state.chatContextMediaId) || null
+    : null;
+
+  const feedHtml =
+    messages.length > 0
+      ? messages
+          .map((msg) => {
+            if (msg.role === 'user') {
+              return `<div class="chat-msg-user">${escapeHtml(msg.text)}</div>`;
+            }
+            const varsHtml =
+              Array.isArray(msg.variations) && msg.variations.length > 0
+                ? `<div class="chat-variations-stack">
+                    ${msg.variations
+                      .map(
+                        (v, i) => `
+                        <button
+                          type="button"
+                          class="chat-var-btn"
+                          data-apply-var-media="${escapeHtml(v.mediaId || '')}"
+                          data-apply-var-panel="${escapeHtml(msg.panelId || '')}"
+                          title="Appliquer cette variation à la case active"
+                        >
+                          <img src="${escapeHtml(resolveMediaUrl(v.relativePath))}" alt="${escapeHtml(v.label || `Variation ${i + 1}`)}" />
+                          <div class="chat-var-caption">${escapeHtml(v.label || `Variation ${i + 1}`)} · Cliquer pour poser</div>
+                        </button>
+                      `
+                      )
+                      .join('')}
+                   </div>`
+                : '';
+
+            return `
+              <div class="chat-msg-assistant">
+                <div>${escapeHtml(msg.text)}</div>
+                ${varsHtml}
+              </div>
+            `;
+          })
+          .join('')
+      : `<div class="chat-msg-assistant">
+          <div>Assistant de prompting IA : rédigez ou affinez vos prompts visuels et descriptions (le placement reste entièrement manuel).</div>
+         </div>`;
+
+  return `
+    <div class="chat-subheader">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <rect x="4" y="6" width="16" height="13" rx="3" />
+        <path d="M9 11h.01M15 11h.01M9 15c1.5 1 4.5 1 6 0M12 2v4" stroke-linecap="round" />
+      </svg>
+      <span style="flex:1;">Chat de Co-Création IA</span>
+      ${
+        messages.length > 0
+          ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-chat-clear" style="padding:2px 6px;min-height:24px;font-size:11px;">Effacer</button>`
+          : ''
+      }
+    </div>
+
+    <div class="chat-feed" id="chat-feed">
+      ${feedHtml}
+    </div>
+
+    <div class="chat-composer">
+      ${
+        contextMedia
+          ? `
+            <div class="chat-context-chip" data-testid="chat-context-chip">
+              <img src="${escapeHtml(resolveMediaUrl(contextMedia.relativePath))}" alt="${escapeHtml(contextMedia.title)}" />
+              <div style="flex:1;min-width:0;">
+                <div style="font-weight:700;">Contexte système IA : ${escapeHtml(contextMedia.title)}</div>
+                <div style="color:var(--ink-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(contextMedia.relativePath)}</div>
+              </div>
+              <button type="button" class="icon-btn" id="btn-chat-clear-context" aria-label="Retirer l'image du contexte système">×</button>
+            </div>
+          `
+          : ''
+      }
+      <div class="chat-target-note">
+        <span>Cible : <strong>${targetPanel ? `Case ${targetPanel.sortOrder}` : 'Planche active'}</strong></span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-chat-open-settings" style="padding:0 4px;min-height:20px;font-size:11px;">Configurer IA</button>
+      </div>
+      <textarea
+        id="chat-prompt-input"
+        class="textarea"
+        rows="2"
+        placeholder="Décrire votre idée ou demander une variante de prompt…"
+        aria-label="Décrire votre idée pour l'assistant IA"
+      >${targetPanel?.imagePrompt ? escapeHtml(targetPanel.imagePrompt) : ''}</textarea>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="btn btn-sm" id="btn-chat-llm" style="flex:1;">Prompt LLM</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-chat-comfy" style="flex:1;">Générer Case</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels) {
+  if (selectedPanel) {
+    const comfyDims = computePanelComfyDimensions(selectedPanel, activePage, 1024);
+    const assetOptions = ws.mediaAssets
+      .map(
+        (m) =>
+          `<option value="${escapeHtml(m.id)}" ${selectedPanel.mediaId === m.id ? 'selected' : ''}>${escapeHtml(m.title)} (${escapeHtml(m.relativePath.split('/').pop())})</option>`
+      )
+      .join('');
+
+    return `
+      <div class="inspector-group">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <h3 class="inspector-title">Case ${selectedPanel.sortOrder}</h3>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-selection">Planche</button>
+        </div>
+        <div class="meta-line tabular">
+          Ratio ComfyUI cible : ${comfyDims.width} × ${comfyDims.height} px (${comfyDims.orientation})
+        </div>
+        <div class="grid-4">
+          <div class="field"><label for="pnl-x">X%</label><input id="pnl-x" class="input tabular" type="number" step="0.5" value="${selectedPanel.x}" data-pnl-num="x" /></div>
+          <div class="field"><label for="pnl-y">Y%</label><input id="pnl-y" class="input tabular" type="number" step="0.5" value="${selectedPanel.y}" data-pnl-num="y" /></div>
+          <div class="field"><label for="pnl-w">L%</label><input id="pnl-w" class="input tabular" type="number" step="0.5" min="5" max="100" value="${selectedPanel.w}" data-pnl-num="w" /></div>
+          <div class="field"><label for="pnl-h">H%</label><input id="pnl-h" class="input tabular" type="number" step="0.5" min="5" max="100" value="${selectedPanel.h}" data-pnl-num="h" /></div>
+        </div>
+        ${
+          hasNonDefaultShape(selectedPanel)
+            ? `<button type="button" class="btn btn-sm" id="btn-reset-polygon">Rétablir rectangle droit</button>`
+            : ''
+        }
+      </div>
+
+      <div class="inspector-group">
+        <h4 style="margin:0;font-size:13px;">Illustration et IA</h4>
+        <div class="field">
+          <label for="pnl-script">Description de scène</label>
+          <textarea id="pnl-script" class="textarea" rows="2">${escapeHtml(selectedPanel.scriptText)}</textarea>
+        </div>
+        <div class="field">
+          <label for="pnl-prompt">Prompt visuel ComfyUI</label>
+          <textarea id="pnl-prompt" class="textarea" rows="3" placeholder="Ex. Franco-Belgian comic panel of…">${escapeHtml(selectedPanel.imagePrompt)}</textarea>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="btn-pnl-llm-prompt">Prompt LLM</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-pnl-comfy-gen">Générer via ComfyUI</button>
+        </div>
+        <div id="pnl-ai-status" class="status-banner" hidden></div>
+      </div>
+
+      <div class="inspector-group">
+        <h4 style="margin:0;font-size:13px;">Image et position</h4>
+        <div class="field">
+          <label for="pnl-media-select">Depuis la bibliothèque</label>
+          <select id="pnl-media-select" class="select">
+            <option value="">Aucune image</option>
+            ${assetOptions}
+          </select>
+        </div>
+        <div class="field">
+          <label for="pnl-anchor">Position du média</label>
+          <select id="pnl-anchor" class="select">
+            <option value="free" ${selectedPanel.mediaAnchor === 'free' ? 'selected' : ''}>Libre (déplaçable en mode Déplacer)</option>
+            <option value="center" ${selectedPanel.mediaAnchor === 'center' ? 'selected' : ''}>Fixée au centre du décor</option>
+            <option value="locked" ${selectedPanel.mediaAnchor === 'locked' ? 'selected' : ''}>Fixée à la position relative actuelle</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <label class="btn btn-sm" for="pnl-upload-file" style="margin:0;flex:1;">Importer dans la case</label>
+          <input id="pnl-upload-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="pnl-fit">Ajustement</label>
+            <select id="pnl-fit" class="select">
+              <option value="cover" ${selectedPanel.imageFit === 'cover' ? 'selected' : ''}>Remplir (Cover)</option>
+              <option value="contain" ${selectedPanel.imageFit === 'contain' ? 'selected' : ''}>Entier (Contain)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pnl-zoom">Zoom (<span class="tabular">${selectedPanel.imageZoom}×</span>)</label>
+            <input id="pnl-zoom" type="range" min="1" max="2.2" step="0.05" value="${selectedPanel.imageZoom}" />
+          </div>
+        </div>
+      </div>
+
+      <div class="inspector-group">
+        <button type="button" class="btn btn-danger btn-sm" id="btn-delete-panel">Supprimer cette case</button>
+      </div>
+    `;
+  }
+
+  if (selectedBubble) {
+    const assignedPanel = pagePanels.find((p) => p.id === selectedBubble.panelId);
+    return `
+      <div class="inspector-group">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <h3 class="inspector-title">Bulle / Cartouche</h3>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-selection">Planche</button>
+        </div>
+        <div class="meta-line">
+          Case assignée : <strong>${assignedPanel ? `Case ${assignedPanel.sortOrder}` : 'Planche libre'}</strong>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="bbl-type">Style</label>
+            <select id="bbl-type" class="select">
+              <option value="speech" ${selectedBubble.type === 'speech' ? 'selected' : ''}>Dialogue</option>
+              <option value="thought" ${selectedBubble.type === 'thought' ? 'selected' : ''}>Pensée</option>
+              <option value="shout" ${selectedBubble.type === 'shout' ? 'selected' : ''}>Cri / Éclat</option>
+              <option value="whisper" ${selectedBubble.type === 'whisper' ? 'selected' : ''}>Murmure</option>
+              <option value="caption" ${selectedBubble.type === 'caption' ? 'selected' : ''}>Cartouche</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="bbl-tail-style">Pointeur</label>
+            <select id="bbl-tail-style" class="select">
+              <option value="straight" ${selectedBubble.tailStyle !== 'curved' ? 'selected' : ''}>Fixe (droit)</option>
+              <option value="curved" ${selectedBubble.tailStyle === 'curved' ? 'selected' : ''}>Courbe</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="bbl-speaker">Locuteur</label>
+          <input id="bbl-speaker" class="input" type="text" value="${escapeHtml(selectedBubble.speaker)}" />
+        </div>
+
+        <label class="toolbar-checkbox" style="justify-content:flex-start;">
+          <input type="checkbox" id="bbl-locked" ${selectedBubble.positionLocked ? 'checked' : ''} />
+          Fixer la position de la bulle
+        </label>
+
+        <div class="field">
+          <label for="bbl-text">Texte</label>
+          <textarea id="bbl-text" class="textarea" rows="3">${escapeHtml(selectedBubble.text)}</textarea>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="bbl-font">Taille police (<span class="tabular">${selectedBubble.fontSize}</span>)</label>
+            <input id="bbl-font" type="range" min="10" max="28" step="1" value="${selectedBubble.fontSize}" />
+          </div>
+          <div class="field">
+            <label for="bbl-align">Alignement</label>
+            <select id="bbl-align" class="select">
+              <option value="center" ${selectedBubble.align === 'center' ? 'selected' : ''}>Centré</option>
+              <option value="left" ${selectedBubble.align === 'left' ? 'selected' : ''}>Gauche</option>
+              <option value="right" ${selectedBubble.align === 'right' ? 'selected' : ''}>Droite</option>
+            </select>
+          </div>
+        </div>
+
+        <button type="button" class="btn btn-sm" id="btn-bbl-llm">Reformuler via LLM</button>
+        <div id="bbl-ai-status" class="status-banner" hidden></div>
+      </div>
+
+      <div class="inspector-group">
+        <button type="button" class="btn btn-danger btn-sm" id="btn-delete-bubble">Supprimer cette bulle</button>
+      </div>
+    `;
+  }
+
+  if (!activePage) return '';
+  return `
+    <div class="inspector-group">
+      <h3 class="inspector-title">Propriétés de la planche</h3>
+      <div class="field">
+        <label for="pg-title">Titre de la planche</label>
+        <input id="pg-title" class="input" type="text" value="${escapeHtml(activePage.title)}" />
+      </div>
+      <div class="field">
+        <label for="pg-notes">Notes de mise en page</label>
+        <textarea id="pg-notes" class="textarea" rows="3">${escapeHtml(activePage.notes)}</textarea>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="pg-margin">Marge (px)</label>
+          <input id="pg-margin" class="input tabular" type="number" min="0" max="160" value="${activePage.margin}" />
+        </div>
+        <div class="field">
+          <label for="pg-gutter">Gouttière (px)</label>
+          <input id="pg-gutter" class="input tabular" type="number" min="4" max="120" value="${activePage.gutter}" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="sel-reading-dir">Sens de lecture du projet</label>
+        <select id="sel-reading-dir" class="select">
+          <option value="ltr" ${ws.project.readingDirection === 'ltr' ? 'selected' : ''}>Gauche → Droite (BD)</option>
+          <option value="rtl" ${ws.project.readingDirection === 'rtl' ? 'selected' : ''}>Droite → Gauche (Manga)</option>
+          <option value="ttb" ${ws.project.readingDirection === 'ttb' ? 'selected' : ''}>Vertical (Webtoon)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="inspector-group">
+      <p style="margin:0;font-size:12px;color:var(--ink-secondary);">
+        Mode Redimensionner : taille, sommets obliques et courbures. Mode Déplacer : recadrer l'image dans sa case. Clic droit sur tout élément pour plus d'actions.
+      </p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm" id="btn-board-add-chapter">+ Chapitre</button>
+        ${
+          ws.pages.length > 1
+            ? `<button type="button" class="btn btn-danger btn-sm" id="btn-delete-page">Supprimer planche</button>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+function updateLiveShapeInDom(container, panel, vertices, edgeCurves) {
+  const clipPathEl = container.querySelector(`#clip-path-${panel.id}`);
+  const outlinePathEl = container.querySelector(`[data-outline-path="${panel.id}"]`);
+  const outlineSvgEl = outlinePathEl?.closest('.board-panel-outline-svg');
+  const surfaceEl = container.querySelector(`[data-panel-surface="${panel.id}"]`);
+  if (!surfaceEl) return;
+
+  const path01 = buildPanelSvgPathData(vertices, edgeCurves, 1, 1);
+  const path100 = buildPanelSvgPathData(vertices, edgeCurves, 100, 100);
+  if (clipPathEl) clipPathEl.setAttribute('d', path01);
+  if (outlinePathEl) outlinePathEl.setAttribute('d', path100);
+  if (outlineSvgEl) outlineSvgEl.removeAttribute('hidden');
+  surfaceEl.style.border = 'none';
+  surfaceEl.style.clipPath = `url(#clip-${panel.id})`;
+}
+
+function bindBoardEvents(
+  container,
+  state,
+  ws,
+  activePage,
+  pagePanels,
+  pageBubbles,
+  selectedPanel,
+  selectedBubble,
+  contentW,
+  contentH,
+  actions
+) {
+  const boardMode = state.boardMode || 'resize';
+  const fixedGap = state.fixedGap !== false;
+
+  // Page tabs & top toolbar
+  container.querySelectorAll('[data-select-page]').forEach((btn) => {
+    btn.addEventListener('click', () => actions.selectPage(btn.dataset.selectPage));
+  });
+
+  container.querySelectorAll('[data-board-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => actions.setBoardMode(btn.dataset.boardMode));
+  });
+
+  container.querySelector('#chk-fixed-gap')?.addEventListener('change', (e) => {
+    actions.setFixedGap(e.target.checked);
+  });
+
+  container.querySelector('#board-zoom-select')?.addEventListener('change', (e) => {
+    actions.setBoardZoom(Number(e.target.value));
+  });
+
+  container.querySelectorAll('[data-close-dock]').forEach((btn) => {
+    btn.addEventListener('click', () => actions.toggleDock(btn.dataset.closeDock, false));
+  });
+
+  container.querySelectorAll('[data-open-dock]').forEach((btn) => {
+    btn.addEventListener('click', () => actions.toggleDock(btn.dataset.openDock, true));
+  });
+
+  container.querySelectorAll('[data-media-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => actions.setMediaTab(btn.dataset.mediaTab));
+  });
+
+  container.querySelectorAll('[data-right-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => actions.setRightTab(btn.dataset.rightTab));
+  });
+
+  container.querySelector('#btn-board-add-page')?.addEventListener('click', async () => {
+    const ch = ws.chapters[0];
+    if (!ch) return;
+    try {
+      const res = await apiRequest('POST', `/api/chapters/${encodeURIComponent(ch.id)}/pages`, {});
+      await actions.refreshWorkspace(res.page.id);
+      showToast('Nouvelle planche ajoutée.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  container.querySelector('#btn-apply-template')?.addEventListener('click', async () => {
+    if (!activePage) return;
+    const tpl = container.querySelector('#board-template-select').value;
+    try {
+      await apiRequest('POST', `/api/pages/${encodeURIComponent(activePage.id)}/template`, {
+        templateId: tpl,
+        preserveScripts: true,
+      });
+      await actions.refreshWorkspace(activePage.id);
+      showToast('Gabarit appliqué à la planche.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  container.querySelector('#btn-add-panel')?.addEventListener('click', async () => {
+    if (!activePage) return;
+    try {
+      const res = await apiRequest('POST', `/api/pages/${encodeURIComponent(activePage.id)}/panels`, {
+        x: 12,
+        y: 12,
+        w: 40,
+        h: 32,
+      });
+      actions.selectPanel(res.panel.id, false);
+      await actions.refreshWorkspace(activePage.id);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // Left MEDIA Dock: upload, click-to-assign, dragstart, and right-click context menu
+  container.querySelector('#dock-media-upload')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const currentTab = container.querySelector('.dock-subtab.is-active')?.dataset.mediaTab || 'all';
+    const category = currentTab === 'all' ? 'panel' : currentTab;
+    try {
+      const dataBase64 = await readFileAsBase64(file);
+      const res = await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/media`, {
+        pageNumber: activePage?.pageNumber || 0,
+        category,
+        title: file.name.replace(/\.[^.]+$/, ''),
+        fileName: file.name,
+        mimeType: file.type,
+        dataBase64,
+      });
+      showToast(`Média enregistré (${res.asset.relativePath}).`, 'success');
+      await actions.refreshWorkspace(activePage?.id);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  container.querySelectorAll('[data-media-card]').forEach((card) => {
+    const mediaId = card.dataset.mediaCard;
+    const asset = ws.mediaAssets.find((m) => m.id === mediaId);
+    card.addEventListener('dragstart', (e) => {
+      e.dataTransfer?.setData('application/x-ac-media', mediaId);
+    });
+    card.addEventListener('click', async () => {
+      const target = selectedPanel || pagePanels.find((p) => !p.mediaId) || pagePanels[0];
+      if (!target) {
+        showToast('Ajoutez d’abord une case sur la planche.');
+        return;
+      }
+      try {
+        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, { mediaId });
+        actions.selectPanel(target.id, false);
+        await actions.refreshWorkspace(activePage?.id);
+        showToast(`Visuel posé sur la case ${target.sortOrder}.`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+    card.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openContextMenu(e.clientX, e.clientY, asset?.title || 'Média', [
+        {
+          label: 'Éditer avec IA (Chat système)',
+          onSelect: () => actions.openChatWithMedia(mediaId, selectedPanel?.id || null),
+        },
+        {
+          label: 'Assigner à la case active',
+          onSelect: async () => {
+            const target = selectedPanel || pagePanels.find((p) => !p.mediaId) || pagePanels[0];
+            if (!target) {
+              showToast('Ajoutez d’abord une case sur la planche.');
+              return;
+            }
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, { mediaId });
+            actions.selectPanel(target.id, false);
+            await actions.refreshWorkspace(activePage?.id);
+            showToast(`Visuel posé sur la case ${target.sortOrder}.`, 'success');
+          },
+        },
+      ]);
+    });
+  });
+
+  // Panel drop targets for media cards AND right-click context menu on panels
+  container.querySelectorAll('[data-panel-surface]').forEach((surface) => {
+    const panelId = surface.dataset.panelSurface;
+    const parentEl = surface.closest('[data-panel-id]');
+
+    surface.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types?.includes('application/x-ac-media')) {
+        e.preventDefault();
+        parentEl?.classList.add('is-drop-target');
+      }
+    });
+    surface.addEventListener('dragleave', () => {
+      parentEl?.classList.remove('is-drop-target');
+    });
+    surface.addEventListener('drop', async (e) => {
+      const mediaId = e.dataTransfer?.getData('application/x-ac-media');
+      parentEl?.classList.remove('is-drop-target');
+      if (!mediaId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, { mediaId });
+        actions.selectPanel(panelId, false);
+        await actions.refreshWorkspace(activePage?.id);
+        showToast('Visuel assigné à la case.', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
+    surface.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const panel = pagePanels.find((p) => p.id === panelId);
+      if (!panel) return;
+      actions.selectPanel(panelId, false);
+
+      const items = [
+        {
+          label: 'Scinder en deux (vertical)',
+          onSelect: async () => {
+            const res = await apiRequest('POST', `/api/panels/${encodeURIComponent(panelId)}/split`, {
+              mode: 'vertical',
+            });
+            actions.selectPanel(res.panel.id, false);
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Case scindée verticalement.', 'success');
+          },
+        },
+        {
+          label: 'Scinder en deux (horizontal)',
+          onSelect: async () => {
+            const res = await apiRequest('POST', `/api/panels/${encodeURIComponent(panelId)}/split`, {
+              mode: 'horizontal',
+            });
+            actions.selectPanel(res.panel.id, false);
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Case scindée horizontalement.', 'success');
+          },
+        },
+        {
+          label: 'Scinder en deux (diagonale)',
+          onSelect: async () => {
+            const res = await apiRequest('POST', `/api/panels/${encodeURIComponent(panelId)}/split`, {
+              mode: 'diagonal',
+            });
+            actions.selectPanel(res.panel.id, false);
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Case scindée en diagonale.', 'success');
+          },
+        },
+      ];
+
+      if (panel.mediaId) {
+        items.push({ separator: true });
+        items.push({
+          label: 'Éditer l’image avec IA',
+          onSelect: () => actions.openChatWithMedia(panel.mediaId, panel.id),
+        });
+        items.push({
+          label: `${panel.mediaAnchor === 'center' ? '✓ ' : ''}Fixer position : centre du décor`,
+          onSelect: async () => {
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+              mediaAnchor: 'center',
+              imageOffsetX: 0,
+              imageOffsetY: 0,
+            });
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Média fixé au centre de la case.', 'success');
+          },
+        });
+        items.push({
+          label: `${panel.mediaAnchor === 'locked' ? '✓ ' : ''}Fixer la position relative actuelle`,
+          onSelect: async () => {
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+              mediaAnchor: 'locked',
+            });
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Position relative du média fixée.', 'success');
+          },
+        });
+        if (panel.mediaAnchor !== 'free') {
+          items.push({
+            label: 'Libérer la position du média',
+            onSelect: async () => {
+              await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+                mediaAnchor: 'free',
+              });
+              await actions.refreshWorkspace(activePage?.id);
+              showToast('Position du média libérée.');
+            },
+          });
+        }
+      }
+
+      if (hasNonDefaultShape(panel)) {
+        items.push({ separator: true });
+        items.push({
+          label: 'Rétablir bords droits',
+          onSelect: async () => {
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+              clipPolygon: null,
+              edgeCurves: null,
+            });
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Bords droits rétablis.');
+          },
+        });
+      }
+
+      items.push({ separator: true });
+      items.push({
+        label: 'Inspecter la case',
+        onSelect: () => {
+          actions.selectPanel(panelId, false);
+          actions.toggleDock('chat', true);
+          actions.setRightTab('inspector');
+        },
+      });
+      items.push({
+        label: 'Supprimer la case',
+        danger: true,
+        onSelect: async () => {
+          await apiRequest('DELETE', `/api/panels/${encodeURIComponent(panelId)}`);
+          actions.clearSelection();
+          await actions.refreshWorkspace(activePage?.id);
+        },
+      });
+
+      openContextMenu(e.clientX, e.clientY, `Case ${panel.sortOrder}`, items);
+    });
+  });
+
+  // Helper to create bubble at coordinates or inside active panel
+  const createBubbleAt = async (type, xPct, yPct) => {
+    if (!activePage) return;
+    const defaultText =
+      type === 'caption'
+        ? 'Texte narratif…'
+        : type === 'shout'
+        ? 'CRAC !'
+        : type === 'whisper'
+        ? 'Chut…'
+        : type === 'thought'
+        ? 'Et si…'
+        : 'Nouveau dialogue…';
+
+    const w = type === 'caption' ? 32 : 28;
+    const h = type === 'caption' ? 9 : 12;
+    const x =
+      xPct !== undefined
+        ? Math.max(2, Math.min(100 - w, Math.round((xPct - w / 2) * 10) / 10))
+        : selectedPanel
+        ? Math.min(100 - w, selectedPanel.x + 4)
+        : 22;
+    const y =
+      yPct !== undefined
+        ? Math.max(2, Math.min(100 - h, Math.round((yPct - h / 2) * 10) / 10))
+        : selectedPanel
+        ? Math.min(100 - h, selectedPanel.y + 4)
+        : 18;
+
+    const hitPanel =
+      xPct !== undefined && yPct !== undefined
+        ? findPanelAtPoint(xPct, yPct, pagePanels)
+        : selectedPanel || findPanelAtPoint(x + w / 2, y + h / 2, pagePanels);
+
+    try {
+      const res = await apiRequest('POST', `/api/pages/${encodeURIComponent(activePage.id)}/bubbles`, {
+        panelId: hitPanel?.id || null,
+        type,
+        speaker: type === 'caption' ? 'Narrateur' : 'Personnage',
+        text: defaultText,
+        x,
+        y,
+        w,
+        h,
+        tailX: Math.min(96, x + w * 0.55),
+        tailY: Math.min(96, y + h + 6),
+      });
+      actions.selectBubble(res.bubble.id, false);
+      await actions.refreshWorkspace(activePage.id);
+      if (hitPanel) {
+        showToast(`Bulle assignée à la case ${hitPanel.sortOrder}.`, 'success');
+      }
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  // BULLES Dock: click & drag
+  container.querySelectorAll('[data-bubble-template]').forEach((btn) => {
+    const bType = btn.dataset.bubbleTemplate;
+    btn.addEventListener('dragstart', (e) => {
+      e.dataTransfer?.setData('application/x-ac-bubble', bType);
+    });
+    btn.addEventListener('click', () => createBubbleAt(bType));
+  });
+
+  // Drop target on bristol content frame for bubbles
+  const contentFrame = container.querySelector('#bristol-content-frame');
+  if (contentFrame) {
+    contentFrame.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types?.includes('application/x-ac-bubble')) {
+        e.preventDefault();
+      }
+    });
+    contentFrame.addEventListener('drop', async (e) => {
+      const bType = e.dataTransfer?.getData('application/x-ac-bubble');
+      if (!bType) return;
+      e.preventDefault();
+      const rect = contentFrame.getBoundingClientRect();
+      const xPct = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+      const yPct = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100;
+      await createBubbleAt(bType, xPct, yPct);
+    });
+  }
+
+  // Clicking desk clears selection
+  container.querySelector('#bristol-sheet')?.addEventListener('mousedown', (e) => {
+    if (
+      e.target.id === 'bristol-sheet' ||
+      e.target.id === 'bristol-content-frame' ||
+      e.target.classList.contains('bristol-margin-guide')
+    ) {
+      actions.clearSelection();
+    }
+  });
+
+  // Panel selection + drag (Move media in `move` mode, Move panel in `resize` mode)
+  container.querySelectorAll('[data-panel-id]').forEach((el) => {
+    const panelId = el.dataset.panelId;
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (
+        e.target.dataset.resizePanel ||
+        e.target.dataset.vertexPanel ||
+        e.target.dataset.curvePanel ||
+        e.target.closest('.panel-floating-bar')
+      ) {
+        return;
+      }
+      e.stopPropagation();
+      const panel = pagePanels.find((p) => p.id === panelId);
+      if (!panel) return;
+      const selectionChanged = selectedPanel?.id !== panelId;
+
+      if (boardMode === 'move') {
+        if (!panel.mediaId) {
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const onUp = (ue) => {
+            window.removeEventListener('mouseup', onUp);
+            if (Math.hypot(ue.clientX - startX, ue.clientY - startY) > 5) {
+              showToast('Aucun média assigné à cette case.');
+            } else if (selectionChanged) {
+              actions.selectPanel(panelId);
+            }
+          };
+          window.addEventListener('mouseup', onUp);
+          return;
+        }
+
+        if (panel.mediaAnchor && panel.mediaAnchor !== 'free') {
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const onUp = (ue) => {
+            window.removeEventListener('mouseup', onUp);
+            if (Math.hypot(ue.clientX - startX, ue.clientY - startY) > 5) {
+              showToast('Position du média fixée (clic droit pour libérer).');
+            } else if (selectionChanged) {
+              actions.selectPanel(panelId);
+            }
+          };
+          window.addEventListener('mouseup', onUp);
+          return;
+        }
+
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const origOffX = panel.imageOffsetX || 0;
+        const origOffY = panel.imageOffsetY || 0;
+        const imgEl = el.querySelector('.board-panel-media');
+        let latestOffX = origOffX;
+        let latestOffY = origOffY;
+        let moved = false;
+
+        const onMove = (me) => {
+          const panelPxW = Math.max(24, (panel.w / 100) * contentW);
+          const panelPxH = Math.max(24, (panel.h / 100) * contentH);
+          const dxPct = ((me.clientX - startX) / panelPxW) * 140;
+          const dyPct = ((me.clientY - startY) / panelPxH) * 140;
+          if (Math.abs(me.clientX - startX) > 3 || Math.abs(me.clientY - startY) > 3) moved = true;
+          latestOffX = Math.max(-100, Math.min(100, Math.round((origOffX - dxPct) * 10) / 10));
+          latestOffY = Math.max(-100, Math.min(100, Math.round((origOffY - dyPct) * 10) / 10));
+          if (imgEl) {
+            imgEl.style.objectPosition = `${50 + latestOffX / 2}% ${50 + latestOffY / 2}%`;
+          }
+        };
+
+        const onUp = async () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          if (moved) {
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+              imageOffsetX: latestOffX,
+              imageOffsetY: latestOffY,
+            });
+            actions.selectPanel(panelId, false);
+            await actions.refreshWorkspace(activePage?.id);
+          } else if (selectionChanged) {
+            actions.selectPanel(panelId);
+          }
+        };
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        return;
+      }
+
+      // Default `resize` mode: drag panel box (+ carry position-locked bubbles)
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origX = panel.x;
+      const origY = panel.y;
+      let latestX = origX;
+      let latestY = origY;
+      let moved = false;
+
+      const onMove = (me) => {
+        const dxPct = ((me.clientX - startX) / contentW) * 100;
+        const dyPct = ((me.clientY - startY) / contentH) * 100;
+        if (Math.abs(dxPct) > 0.3 || Math.abs(dyPct) > 0.3) moved = true;
+        latestX = Math.max(0, Math.min(100 - panel.w, Math.round((origX + dxPct) * 10) / 10));
+        latestY = Math.max(0, Math.min(100 - panel.h, Math.round((origY + dyPct) * 10) / 10));
+        el.style.left = `${latestX}%`;
+        el.style.top = `${latestY}%`;
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (moved) {
+          const dx = Math.round((latestX - origX) * 10) / 10;
+          const dy = Math.round((latestY - origY) * 10) / 10;
+          await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+            x: latestX,
+            y: latestY,
+          });
+          // Move locked bubbles attached to this panel
+          const lockedBubbles = pageBubbles.filter((b) => b.panelId === panelId && b.positionLocked);
+          for (const b of lockedBubbles) {
+            await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(b.id)}`, {
+              x: Math.max(0, Math.min(100 - b.w, Math.round((b.x + dx) * 10) / 10)),
+              y: Math.max(0, Math.min(100 - b.h, Math.round((b.y + dy) * 10) / 10)),
+              tailX: Math.max(0, Math.min(100, Math.round((b.tailX + dx) * 10) / 10)),
+              tailY: Math.max(0, Math.min(100, Math.round((b.tailY + dy) * 10) / 10)),
+            });
+          }
+          actions.selectPanel(panelId, false);
+          await actions.refreshWorkspace(activePage?.id);
+        } else if (selectionChanged) {
+          actions.selectPanel(panelId);
+        }
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // 8-handle panel resizing + Fixed-Gap adjacent adaptation
+  container.querySelectorAll('[data-resize-panel]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const panelId = handle.dataset.resizePanel;
+      const dir = handle.dataset.resizeDir || 'se';
+      const panel = pagePanels.find((p) => p.id === panelId);
+      const panelEl = container.querySelector(`[data-panel-id="${panelId}"]`);
+      if (!panel || !panelEl) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origRect = { x: panel.x, y: panel.y, w: panel.w, h: panel.h };
+      let latestRect = { ...origRect };
+      let latestAdjacents = [];
+      const touchedIds = new Set();
+
+      const onMove = (me) => {
+        const dx = ((me.clientX - startX) / contentW) * 100;
+        const dy = ((me.clientY - startY) / contentH) * 100;
+
+        let nx = origRect.x;
+        let ny = origRect.y;
+        let nw = origRect.w;
+        let nh = origRect.h;
+
+        if (dir.includes('e')) {
+          nw = Math.max(8, Math.min(100 - origRect.x, origRect.w + dx));
+        }
+        if (dir.includes('s')) {
+          nh = Math.max(8, Math.min(100 - origRect.y, origRect.h + dy));
+        }
+        if (dir.includes('w')) {
+          const right = origRect.x + origRect.w;
+          nx = Math.max(0, Math.min(right - 8, origRect.x + dx));
+          nw = right - nx;
+        }
+        if (dir.includes('n')) {
+          const bottom = origRect.y + origRect.h;
+          ny = Math.max(0, Math.min(bottom - 8, origRect.y + dy));
+          nh = bottom - ny;
+        }
+
+        latestRect = {
+          x: Math.round(nx * 10) / 10,
+          y: Math.round(ny * 10) / 10,
+          w: Math.round(nw * 10) / 10,
+          h: Math.round(nh * 10) / 10,
+        };
+
+        panelEl.style.left = `${latestRect.x}%`;
+        panelEl.style.top = `${latestRect.y}%`;
+        panelEl.style.width = `${latestRect.w}%`;
+        panelEl.style.height = `${latestRect.h}%`;
+
+        latestAdjacents = computeAdjacentPanelsOnResize(pagePanels, panelId, origRect, latestRect, {
+          fixedGap,
+        });
+        const adjMap = new Map(latestAdjacents.map((item) => [item.id, item.patch]));
+        for (const id of adjMap.keys()) touchedIds.add(id);
+
+        for (const id of touchedIds) {
+          const adjEl = container.querySelector(`[data-panel-id="${id}"]`);
+          const base = pagePanels.find((p) => p.id === id);
+          if (!adjEl || !base) continue;
+          const coords = adjMap.get(id) || base;
+          adjEl.style.left = `${coords.x}%`;
+          adjEl.style.top = `${coords.y}%`;
+          adjEl.style.width = `${coords.w}%`;
+          adjEl.style.height = `${coords.h}%`;
+        }
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        const updates = [{ id: panelId, patch: latestRect }, ...latestAdjacents];
+        await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+          updates,
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // Oblique Vertex Handles (drag corners to tilt/skew borders + adapt oblique sibling)
+  container.querySelectorAll('[data-vertex-panel]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const panelId = handle.dataset.vertexPanel;
+      const idx = Number(handle.dataset.vertexIdx);
+      const panel = pagePanels.find((p) => p.id === panelId);
+      if (!panel) return;
+
+      const origVerts = parsePolygonVertices(panel.clipPolygon);
+      const curves = parseEdgeCurves(panel.edgeCurves, origVerts.length);
+      let latestVerts = origVerts.map((v) => [...v]);
+      let latestSibUpdates = [];
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const panelPxW = Math.max(24, (panel.w / 100) * contentW);
+      const panelPxH = Math.max(24, (panel.h / 100) * contentH);
+
+      const onMove = (me) => {
+        const dxLocal = ((me.clientX - startX) / panelPxW) * 100;
+        const dyLocal = ((me.clientY - startY) / panelPxH) * 100;
+        latestVerts = origVerts.map((v) => [...v]);
+        latestVerts[idx] = [
+          Math.max(0, Math.min(100, Math.round((origVerts[idx][0] + dxLocal) * 10) / 10)),
+          Math.max(0, Math.min(100, Math.round((origVerts[idx][1] + dyLocal) * 10) / 10)),
+        ];
+        handle.style.left = `${latestVerts[idx][0]}%`;
+        handle.style.top = `${latestVerts[idx][1]}%`;
+        updateLiveShapeInDom(container, panel, latestVerts, curves);
+
+        latestSibUpdates = computeObliqueSiblingAdaptation(
+          pagePanels,
+          panelId,
+          origVerts,
+          latestVerts,
+          curves,
+          { fixedGap }
+        );
+        for (const u of latestSibUpdates) {
+          const sib = pagePanels.find((p) => p.id === u.id);
+          if (!sib) continue;
+          updateLiveShapeInDom(
+            container,
+            sib,
+            parsePolygonVertices(u.patch.clipPolygon),
+            parseEdgeCurves(u.patch.edgeCurves)
+          );
+        }
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        const updates = [
+          {
+            id: panelId,
+            patch: {
+              clipPolygon: formatPolygonVertices(latestVerts),
+            },
+          },
+          ...latestSibUpdates,
+        ];
+        await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+          updates,
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // Edge Curve Handles (drag mid-edge diamond to curve borders + adapt oblique sibling)
+  container.querySelectorAll('[data-curve-panel]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const panelId = handle.dataset.curvePanel;
+      const idx = Number(handle.dataset.curveIdx);
+      const panel = pagePanels.find((p) => p.id === panelId);
+      if (!panel) return;
+
+      const verts = parsePolygonVertices(panel.clipPolygon);
+      const origCurves = parseEdgeCurves(panel.edgeCurves, verts.length);
+      const p0 = verts[idx];
+      const p1 = verts[(idx + 1) % verts.length];
+      const baseGeo = computeEdgeGeometry(p0, p1, origCurves[idx], 1, 1);
+
+      let latestCurves = [...origCurves];
+      let latestSibUpdates = [];
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const panelPxW = Math.max(24, (panel.w / 100) * contentW);
+      const panelPxH = Math.max(24, (panel.h / 100) * contentH);
+
+      const onMove = (me) => {
+        const dxLocal = ((me.clientX - startX) / panelPxW) * 100;
+        const dyLocal = ((me.clientY - startY) / panelPxH) * 100;
+        const deltaCurve = dxLocal * baseGeo.nx + dyLocal * baseGeo.ny;
+        latestCurves = [...origCurves];
+        latestCurves[idx] = Math.max(
+          -25,
+          Math.min(25, Math.round((origCurves[idx] + deltaCurve) * 10) / 10)
+        );
+        const curGeo = computeEdgeGeometry(p0, p1, latestCurves[idx], 1, 1);
+        handle.style.left = `${curGeo.hx}%`;
+        handle.style.top = `${curGeo.hy}%`;
+        updateLiveShapeInDom(container, panel, verts, latestCurves);
+
+        latestSibUpdates = computeObliqueSiblingAdaptation(
+          pagePanels,
+          panelId,
+          verts,
+          verts,
+          latestCurves,
+          { fixedGap }
+        );
+        for (const u of latestSibUpdates) {
+          const sib = pagePanels.find((p) => p.id === u.id);
+          if (!sib) continue;
+          updateLiveShapeInDom(
+            container,
+            sib,
+            parsePolygonVertices(u.patch.clipPolygon),
+            parseEdgeCurves(u.patch.edgeCurves)
+          );
+        }
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        const updates = [
+          {
+            id: panelId,
+            patch: {
+              clipPolygon: panel.clipPolygon || formatPolygonVertices(verts),
+              edgeCurves: JSON.stringify(latestCurves),
+            },
+          },
+          ...latestSibUpdates,
+        ];
+        await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+          updates,
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // Floating bar actions on selected panel
+  if (selectedPanel) {
+    container.querySelectorAll('[data-split-panel]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          const res = await apiRequest(
+            'POST',
+            `/api/panels/${encodeURIComponent(selectedPanel.id)}/split`,
+            { mode: btn.dataset.splitPanel }
+          );
+          actions.selectPanel(res.panel.id, false);
+          await actions.refreshWorkspace(activePage?.id);
+          showToast('Case scindée.', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+    });
+
+    container.querySelector('[data-inspect-panel]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      actions.toggleDock('chat', true);
+      actions.setRightTab('inspector');
+    });
+
+    container.querySelector('[data-quick-delete-panel]')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await apiRequest('DELETE', `/api/panels/${encodeURIComponent(selectedPanel.id)}`);
+      actions.clearSelection();
+      await actions.refreshWorkspace(activePage?.id);
+    });
+  }
+
+  // Bubble selection, move (with drop-assignment to panel), resize, tail drag, and right-click context menu
+  container.querySelectorAll('[data-bubble-id]').forEach((el) => {
+    const bubbleId = el.dataset.bubbleId;
+
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const bubble = pageBubbles.find((b) => b.id === bubbleId);
+      if (!bubble) return;
+      actions.selectBubble(bubbleId, false);
+
+      openContextMenu(e.clientX, e.clientY, 'Bulle / Dialogue', [
+        {
+          label: bubble.positionLocked ? '✓ Position fixée (cliquer pour libérer)' : 'Fixer la position',
+          onSelect: async () => {
+            await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(bubbleId)}`, {
+              positionLocked: !bubble.positionLocked,
+            });
+            await actions.refreshWorkspace(activePage?.id);
+            showToast(bubble.positionLocked ? 'Position de la bulle libérée.' : 'Position de la bulle fixée.');
+          },
+        },
+        { separator: true },
+        {
+          label: `${bubble.tailStyle !== 'curved' ? '✓ ' : ''}Pointeur fixe (droit)`,
+          onSelect: async () => {
+            await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(bubbleId)}`, {
+              tailStyle: 'straight',
+            });
+            await actions.refreshWorkspace(activePage?.id);
+          },
+        },
+        {
+          label: `${bubble.tailStyle === 'curved' ? '✓ ' : ''}Pointeur courbe`,
+          onSelect: async () => {
+            await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(bubbleId)}`, {
+              tailStyle: 'curved',
+            });
+            await actions.refreshWorkspace(activePage?.id);
+          },
+        },
+        { separator: true },
+        {
+          label: 'Inspecter la bulle',
+          onSelect: () => {
+            actions.selectBubble(bubbleId, false);
+            actions.toggleDock('chat', true);
+            actions.setRightTab('inspector');
+          },
+        },
+        {
+          label: 'Supprimer la bulle',
+          danger: true,
+          onSelect: async () => {
+            await apiRequest('DELETE', `/api/bubbles/${encodeURIComponent(bubbleId)}`);
+            actions.clearSelection();
+            await actions.refreshWorkspace(activePage?.id);
+          },
+        },
+      ]);
+    });
+
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.dataset.resizeBubble) return;
+      e.stopPropagation();
+      const bubble = pageBubbles.find((b) => b.id === bubbleId);
+      if (!bubble) return;
+      const selectionChanged = selectedBubble?.id !== bubbleId;
+
+      if (bubble.positionLocked) {
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const onUp = (ue) => {
+          window.removeEventListener('mouseup', onUp);
+          if (Math.hypot(ue.clientX - startX, ue.clientY - startY) > 5) {
+            showToast('Position de la bulle fixée (clic droit pour libérer).');
+          } else if (selectionChanged) {
+            actions.selectBubble(bubbleId);
+          }
+        };
+        window.addEventListener('mouseup', onUp);
+        return;
+      }
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origX = bubble.x;
+      const origY = bubble.y;
+      let latestX = origX;
+      let latestY = origY;
+      let moved = false;
+
+      const onMove = (me) => {
+        const dx = ((me.clientX - startX) / contentW) * 100;
+        const dy = ((me.clientY - startY) / contentH) * 100;
+        if (Math.abs(dx) > 0.3 || Math.abs(dy) > 0.3) moved = true;
+        latestX = Math.max(0, Math.min(100 - bubble.w, Math.round((origX + dx) * 10) / 10));
+        latestY = Math.max(0, Math.min(100 - bubble.h, Math.round((origY + dy) * 10) / 10));
+        el.style.left = `${latestX}%`;
+        el.style.top = `${latestY}%`;
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (moved) {
+          const hitPanel = findPanelAtPoint(
+            latestX + bubble.w / 2,
+            latestY + bubble.h / 2,
+            pagePanels
+          );
+          await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(bubbleId)}`, {
+            x: latestX,
+            y: latestY,
+            panelId: hitPanel?.id || null,
+          });
+          actions.selectBubble(bubbleId, false);
+          await actions.refreshWorkspace(activePage?.id);
+          if (hitPanel && hitPanel.id !== bubble.panelId) {
+            showToast(`Bulle assignée à la case ${hitPanel.sortOrder}.`, 'success');
+          }
+        } else if (selectionChanged) {
+          actions.selectBubble(bubbleId);
+        }
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  container.querySelectorAll('[data-resize-bubble]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const bubbleId = handle.dataset.resizeBubble;
+      const bubble = pageBubbles.find((b) => b.id === bubbleId);
+      const bEl = container.querySelector(`[data-bubble-id="${bubbleId}"]`);
+      if (!bubble || !bEl) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let latestW = bubble.w;
+      let latestH = bubble.h;
+
+      const onMove = (me) => {
+        const dw = ((me.clientX - startX) / contentW) * 100;
+        const dh = ((me.clientY - startY) / contentH) * 100;
+        latestW = Math.max(10, Math.min(100 - bubble.x, Math.round((bubble.w + dw) * 10) / 10));
+        latestH = Math.max(5, Math.min(100 - bubble.y, Math.round((bubble.h + dh) * 10) / 10));
+        bEl.style.width = `${latestW}%`;
+        bEl.style.height = `${latestH}%`;
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(bubbleId)}`, {
+          w: latestW,
+          h: latestH,
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  container.querySelectorAll('[data-tail-bubble]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const bubbleId = handle.dataset.tailBubble;
+      const bubble = pageBubbles.find((b) => b.id === bubbleId);
+      if (!bubble) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let latestTX = bubble.tailX;
+      let latestTY = bubble.tailY;
+
+      const onMove = (me) => {
+        const dx = ((me.clientX - startX) / contentW) * 100;
+        const dy = ((me.clientY - startY) / contentH) * 100;
+        latestTX = Math.max(0, Math.min(100, Math.round((bubble.tailX + dx) * 10) / 10));
+        latestTY = Math.max(0, Math.min(100, Math.round((bubble.tailY + dy) * 10) / 10));
+        handle.style.left = `${latestTX}%`;
+        handle.style.top = `${latestTY}%`;
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(bubbleId)}`, {
+          tailX: latestTX,
+          tailY: latestTY,
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // Right Dock: Chat Co-Creation IA
+  const chatFeed = container.querySelector('#chat-feed');
+  if (chatFeed) {
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+  }
+
+  container.querySelector('#btn-chat-open-settings')?.addEventListener('click', openAiSettingsModal);
+
+  container.querySelector('#btn-chat-clear-context')?.addEventListener('click', () => {
+    actions.clearChatContextMedia();
+  });
+
+  container.querySelector('#btn-chat-clear')?.addEventListener('click', async () => {
+    await apiRequest('DELETE', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`);
+    await actions.refreshWorkspace(activePage?.id);
+  });
+
+  container.querySelectorAll('[data-apply-var-media]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const mediaId = btn.dataset.applyVarMedia;
+      const msgPanelId = btn.dataset.applyVarPanel;
+      const target =
+        selectedPanel || pagePanels.find((p) => p.id === msgPanelId) || pagePanels[0];
+      if (!target || !mediaId) {
+        showToast('Sélectionnez une case sur la planche.');
+        return;
+      }
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, { mediaId });
+      actions.selectPanel(target.id, false);
+      await actions.refreshWorkspace(activePage?.id);
+      showToast(`Variation appliquée à la case ${target.sortOrder}.`, 'success');
+    });
+  });
+
+  container.querySelector('#btn-chat-llm')?.addEventListener('click', async () => {
+    const inputEl = container.querySelector('#chat-prompt-input');
+    const idea = inputEl?.value.trim() || '';
+    if (!idea) {
+      showToast('Décrivez votre idée avant de lancer le LLM.', 'error');
+      return;
+    }
+    const target = selectedPanel || pagePanels[0] || null;
+    await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
+      role: 'user',
+      text: idea,
+      panelId: target?.id || null,
+      contextMediaId: state.chatContextMediaId || null,
+    });
+
+    try {
+      const res = await apiRequest('POST', '/api/ai/llm/generate', {
+        mode: 'image_prompt',
+        format: ws.project.format,
+        scriptText: idea,
+        referenceMediaId: state.chatContextMediaId || null,
+      });
+      const promptText = res.text || '';
+      if (target) {
+        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, {
+          imagePrompt: promptText,
+        });
+      }
+      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
+        role: 'assistant',
+        text: `Prompt suggéré${target ? ` (case ${target.sortOrder})` : ''} : ${promptText}`,
+        panelId: target?.id || null,
+        contextMediaId: state.chatContextMediaId || null,
+      });
+    } catch (err) {
+      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
+        role: 'assistant',
+        text: `Endpoint LLM local indisponible (${err.message}). Vérifiez l'URL dans « Générateur ».`,
+        panelId: target?.id || null,
+      });
+    }
+    await actions.refreshWorkspace(activePage?.id);
+  });
+
+  container.querySelector('#btn-chat-comfy')?.addEventListener('click', async () => {
+    const inputEl = container.querySelector('#chat-prompt-input');
+    const target = selectedPanel || pagePanels[0] || null;
+    const prompt = inputEl?.value.trim() || target?.imagePrompt?.trim() || '';
+    if (!prompt) {
+      showToast('Décrivez la case à générer.', 'error');
+      return;
+    }
+    if (!target || !activePage) {
+      showToast('Ajoutez d’abord une case sur la planche.', 'error');
+      return;
+    }
+
+    await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
+      role: 'user',
+      text: `Générer case ${target.sortOrder} : ${prompt}`,
+      panelId: target.id,
+      contextMediaId: state.chatContextMediaId || null,
+    });
+
+    try {
+      const res = await apiRequest('POST', '/api/ai/comfy/generate', {
+        projectId: ws.project.id,
+        pageId: activePage.id,
+        panelId: target.id,
+        prompt,
+      });
+      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
+        role: 'assistant',
+        text: `Illustration générée en ${res.dimensions.width}×${res.dimensions.height} (${res.asset.relativePath}).`,
+        panelId: target.id,
+        variations: [
+          {
+            mediaId: res.asset.id,
+            relativePath: res.asset.relativePath,
+            label: `Case ${target.sortOrder} · ${res.dimensions.width}×${res.dimensions.height}`,
+          },
+        ],
+      });
+      showToast('Case générée via ComfyUI.', 'success');
+    } catch (err) {
+      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
+        role: 'assistant',
+        text: `ComfyUI local hors ligne (${err.message}). Vérifiez le port dans « Générateur ».`,
+        panelId: target.id,
+      });
+    }
+    await actions.refreshWorkspace(activePage.id);
+  });
+
+  // Inspector bindings
+  container.querySelector('#btn-clear-selection')?.addEventListener('click', actions.clearSelection);
+
+  container.querySelector('#btn-board-add-chapter')?.addEventListener('click', async () => {
+    const num = ws.chapters.length + 1;
+    try {
+      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chapters`, {
+        title: ws.project.format === 'webtoon' ? `Épisode ${num}` : `Chapitre ${num}`,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+      showToast('Chapitre ajouté.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  container.querySelector('#sel-reading-dir')?.addEventListener('change', async (e) => {
+    await apiRequest('PATCH', `/api/projects/${encodeURIComponent(ws.project.id)}`, {
+      readingDirection: e.target.value,
+    });
+    await actions.refreshWorkspace(activePage?.id);
+  });
+
+  if (selectedPanel) {
+    container.querySelectorAll('[data-pnl-num]').forEach((input) => {
+      input.addEventListener('change', async () => {
+        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+          [input.dataset.pnlNum]: Number(input.value),
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      });
+    });
+
+    container.querySelector('#btn-reset-polygon')?.addEventListener('click', async () => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        clipPolygon: null,
+        edgeCurves: null,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+
+    container.querySelector('#pnl-script')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        scriptText: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id, false);
+    });
+
+    container.querySelector('#pnl-prompt')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        imagePrompt: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id, false);
+    });
+
+    container.querySelector('#pnl-media-select')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        mediaId: e.target.value || null,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+
+    container.querySelector('#pnl-anchor')?.addEventListener('change', async (e) => {
+      const anchor = e.target.value;
+      const patch = { mediaAnchor: anchor };
+      if (anchor === 'center') {
+        patch.imageOffsetX = 0;
+        patch.imageOffsetY = 0;
+      }
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, patch);
+      await actions.refreshWorkspace(activePage?.id);
+    });
+
+    container.querySelector('#pnl-fit')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        imageFit: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+
+    container.querySelector('#pnl-zoom')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        imageZoom: Number(e.target.value),
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+
+    container.querySelector('#pnl-upload-file')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file || !activePage) return;
+      try {
+        const dataBase64 = await readFileAsBase64(file);
+        const res = await apiRequest(
+          'POST',
+          `/api/projects/${encodeURIComponent(ws.project.id)}/media`,
+          {
+            pageNumber: activePage.pageNumber,
+            category: 'panel',
+            title: file.name.replace(/\.[^.]+$/, ''),
+            fileName: file.name,
+            mimeType: file.type,
+            dataBase64,
+          }
+        );
+        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+          mediaId: res.asset.id,
+        });
+        showToast(`Image enregistrée (${res.asset.relativePath}) et placée.`, 'success');
+        await actions.refreshWorkspace(activePage.id);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
+    container.querySelector('#btn-pnl-llm-prompt')?.addEventListener('click', async () => {
+      const status = container.querySelector('#pnl-ai-status');
+      const scriptText = container.querySelector('#pnl-script').value;
+      status.hidden = false;
+      status.className = 'status-banner';
+      status.textContent = 'Génération du prompt via LLM…';
+      try {
+        const res = await apiRequest('POST', '/api/ai/llm/generate', {
+          mode: 'image_prompt',
+          format: ws.project.format,
+          scriptText,
+          referenceMediaId: selectedPanel.mediaId || state.chatContextMediaId || null,
+        });
+        container.querySelector('#pnl-prompt').value = res.text || '';
+        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+          imagePrompt: res.text || '',
+        });
+        status.className = 'status-banner is-ok';
+        status.textContent = 'Prompt ComfyUI généré.';
+      } catch (err) {
+        status.className = 'status-banner is-error';
+        status.textContent = err.message;
+      }
+    });
+
+    container.querySelector('#btn-pnl-comfy-gen')?.addEventListener('click', async () => {
+      const status = container.querySelector('#pnl-ai-status');
+      const prompt = container.querySelector('#pnl-prompt').value.trim();
+      if (!prompt) {
+        showToast('Renseignez un prompt visuel avant de lancer ComfyUI.', 'error');
+        return;
+      }
+      status.hidden = false;
+      status.className = 'status-banner';
+      status.textContent = 'Envoi à ComfyUI au ratio exact de la case…';
+      try {
+        const res = await apiRequest('POST', '/api/ai/comfy/generate', {
+          projectId: ws.project.id,
+          pageId: activePage.id,
+          panelId: selectedPanel.id,
+          prompt,
+        });
+        status.className = 'status-banner is-ok';
+        status.textContent = `Image générée (${res.dimensions.width}×${res.dimensions.height}) : ${res.asset.relativePath}`;
+        await actions.refreshWorkspace(activePage.id);
+      } catch (err) {
+        status.className = 'status-banner is-error';
+        status.textContent = err.message;
+      }
+    });
+
+    container.querySelector('#btn-delete-panel')?.addEventListener('click', async () => {
+      await apiRequest('DELETE', `/api/panels/${encodeURIComponent(selectedPanel.id)}`);
+      actions.clearSelection();
+      await actions.refreshWorkspace(activePage?.id);
+    });
+  }
+
+  if (selectedBubble) {
+    container.querySelector('#bbl-type')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+        type: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+    container.querySelector('#bbl-tail-style')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+        tailStyle: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+    container.querySelector('#bbl-locked')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+        positionLocked: e.target.checked,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+    container.querySelector('#bbl-speaker')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+        speaker: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id, false);
+    });
+    container.querySelector('#bbl-text')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+        text: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+    container.querySelector('#bbl-font')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+        fontSize: Number(e.target.value),
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+    container.querySelector('#bbl-align')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+        align: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+    container.querySelector('#btn-bbl-llm')?.addEventListener('click', async () => {
+      const status = container.querySelector('#bbl-ai-status');
+      status.hidden = false;
+      status.className = 'status-banner';
+      status.textContent = 'Reformulation via LLM…';
+      try {
+        const res = await apiRequest('POST', '/api/ai/llm/generate', {
+          mode: 'rewrite_dialogue',
+          format: ws.project.format,
+          dialogue: container.querySelector('#bbl-text').value,
+        });
+        await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`, {
+          text: res.text,
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      } catch (err) {
+        status.className = 'status-banner is-error';
+        status.textContent = err.message;
+      }
+    });
+    container.querySelector('#btn-delete-bubble')?.addEventListener('click', async () => {
+      await apiRequest('DELETE', `/api/bubbles/${encodeURIComponent(selectedBubble.id)}`);
+      actions.clearSelection();
+      await actions.refreshWorkspace(activePage?.id);
+    });
+  }
+
+  if (!selectedPanel && !selectedBubble && activePage) {
+    container.querySelector('#pg-title')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}`, {
+        title: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage.id);
+    });
+    container.querySelector('#pg-notes')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}`, {
+        notes: e.target.value,
+      });
+      await actions.refreshWorkspace(activePage.id, false);
+    });
+    container.querySelector('#pg-margin')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}`, {
+        margin: Number(e.target.value),
+      });
+      await actions.refreshWorkspace(activePage.id);
+    });
+    container.querySelector('#pg-gutter')?.addEventListener('change', async (e) => {
+      await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}`, {
+        gutter: Number(e.target.value),
+      });
+      await actions.refreshWorkspace(activePage.id);
+    });
+    container.querySelector('#btn-delete-page')?.addEventListener('click', async () => {
+      await apiRequest('DELETE', `/api/pages/${encodeURIComponent(activePage.id)}`);
+      await actions.refreshWorkspace();
+      showToast('Planche supprimée.', 'success');
+    });
+  }
+}

@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  FORMAT_PRESETS,
+  buildGridPanels,
+  sortPanelsByReadingOrder,
+  getLayoutTemplates,
+} from './formats.mjs';
+import {
+  slugifyProjectName,
+  formatMediaFilename,
+  buildRelativeMediaPath,
+  parseExtensionFromMimeOrName,
+} from './media-naming.mjs';
+import {
+  computePanelComfyDimensions,
+  DEFAULT_COMFY_WORKFLOW,
+  injectComfyWorkflow,
+} from './comfy-math.mjs';
+import { buildPdfFromJpegPages } from './pdf-builder.mjs';
+import {
+  buildPanelSvgPathData,
+  computeAdjacentPanelsOnResize,
+  computeObliqueSiblingAdaptation,
+  findPanelAtPoint,
+  parsePolygonVertices,
+} from './panel-geometry.mjs';
+
+test('format presets include BD, Comics, Manga RTL, and Webtoon', () => {
+  assert.equal(FORMAT_PRESETS.bd.readingDirection, 'ltr');
+  assert.equal(FORMAT_PRESETS.manga.readingDirection, 'rtl');
+  assert.equal(FORMAT_PRESETS.manga.grayscale, true);
+  assert.equal(FORMAT_PRESETS.webtoon.readingDirection, 'ttb');
+  assert.ok(getLayoutTemplates('webtoon')[0].id === 'webtoon_scroll');
+});
+
+test('sortPanelsByReadingOrder sorts LTR left-to-right and Manga RTL right-to-left', () => {
+  const row = [
+    { id: 'left', x: 0, y: 0, w: 48, h: 48 },
+    { id: 'right', x: 52, y: 0, w: 48, h: 48 },
+  ];
+  const ltr = sortPanelsByReadingOrder(row, 'ltr');
+  assert.deepEqual(
+    ltr.map((p) => p.id),
+    ['left', 'right']
+  );
+
+  const rtl = sortPanelsByReadingOrder(row, 'rtl');
+  assert.deepEqual(
+    rtl.map((p) => p.id),
+    ['right', 'left']
+  );
+});
+
+test('buildGridPanels produces bounded normalized coordinates and diagonal polygons', () => {
+  const panels = buildGridPanels('grid_3x2', 'ltr', 2.4);
+  assert.equal(panels.length, 6);
+  for (const p of panels) {
+    assert.ok(p.x >= 0 && p.x + p.w <= 100.1);
+    assert.ok(p.y >= 0 && p.y + p.h <= 100.1);
+  }
+
+  const diagPanels = buildGridPanels('comic_diag', 'ltr', 2.4);
+  assert.equal(diagPanels.length, 6);
+  assert.ok(diagPanels[0].clipPolygon && diagPanels[0].clipPolygon.includes('0 0'));
+  assert.ok(diagPanels[1].clipPolygon && diagPanels[1].clipPolygon.includes('100 100'));
+});
+
+test('media naming enforces ./images/<project>/xx-yyy.<ext>', () => {
+  assert.equal(slugifyProjectName("Les Veilleurs d'Ardoise"), 'les-veilleurs-d-ardoise');
+  assert.equal(formatMediaFilename(1, 2, 'png'), '01-002.png');
+  assert.equal(
+    buildRelativeMediaPath("Chroniques d'Été", 3, 14, 'webp'),
+    './images/chroniques-d-ete/03-014.webp'
+  );
+  assert.equal(parseExtensionFromMimeOrName('image/jpeg', 'cover.jpeg'), 'jpg');
+});
+
+test('computePanelComfyDimensions returns multiples of 64 matching panel aspect ratio', () => {
+  const page = { pageWidth: 1654, pageHeight: 2339, margin: 48 };
+  const widePanel = { w: 100, h: 40 };
+  const wideDim = computePanelComfyDimensions(widePanel, page, 1024);
+  assert.equal(wideDim.width % 64, 0);
+  assert.equal(wideDim.height % 64, 0);
+  assert.equal(wideDim.orientation, 'landscape');
+  assert.ok(wideDim.width > wideDim.height);
+
+  const tallPanel = { w: 40, h: 90 };
+  const tallDim = computePanelComfyDimensions(tallPanel, page, 1024);
+  assert.equal(tallDim.orientation, 'portrait');
+  assert.ok(tallDim.height > tallDim.width);
+});
+
+test('injectComfyWorkflow preserves integer types for dimensions and seed', () => {
+  const workflow = injectComfyWorkflow(DEFAULT_COMFY_WORKFLOW, {
+    prompt: 'Breton harbor mist',
+    negative: 'blurry',
+    width: 1152,
+    height: 896,
+    seed: 424242,
+  });
+  assert.equal(workflow['5'].inputs.width, 1152);
+  assert.equal(workflow['5'].inputs.height, 896);
+  assert.equal(workflow['3'].inputs.seed, 424242);
+  assert.equal(workflow['6'].inputs.text, 'Breton harbor mist');
+});
+
+test('buildPdfFromJpegPages outputs valid PDF 1.4 structure', () => {
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  const pdfBytes = buildPdfFromJpegPages([
+    { width: 800, height: 1131, jpegBytes: fakeJpeg },
+    { width: 800, height: 1131, jpegBytes: fakeJpeg },
+  ]);
+  const text = new TextDecoder().decode(pdfBytes);
+  assert.ok(text.startsWith('%PDF-1.4'));
+  assert.ok(text.includes('/Count 2'));
+  assert.ok(text.trimEnd().endsWith('%%EOF'));
+});
+
+test('computeAdjacentPanelsOnResize adapts adjacent panels and uses max extent for 2-vs-1 boundaries', () => {
+  const panels = [
+    { id: 'p1', x: 0, y: 0, w: 48.8, h: 46 },
+    { id: 'p2', x: 51.2, y: 0, w: 48.8, h: 46 },
+    { id: 'p3', x: 0, y: 48.4, w: 100, h: 51.6 },
+  ];
+
+  // Shrinking p1 height alone must NOT affect p3 because p2 still extends to y=46 ("s'adapte au plus grand")
+  const shrinkOne = computeAdjacentPanelsOnResize(
+    panels,
+    'p1',
+    { x: 0, y: 0, w: 48.8, h: 46 },
+    { x: 0, y: 0, w: 48.8, h: 35 },
+    { fixedGap: true }
+  );
+  assert.equal(shrinkOne.length, 0);
+
+  // Expanding p1 downward past p2 MUST push p3 down while preserving the 2.4% gap
+  const expandOne = computeAdjacentPanelsOnResize(
+    panels,
+    'p1',
+    { x: 0, y: 0, w: 48.8, h: 46 },
+    { x: 0, y: 0, w: 48.8, h: 55 },
+    { fixedGap: true }
+  );
+  assert.equal(expandOne.length, 1);
+  assert.equal(expandOne[0].id, 'p3');
+  assert.equal(expandOne[0].patch.y, 57.4);
+
+  // Moving p3's top edge upward MUST shrink both p1 and p2 equally
+  const moveWideTop = computeAdjacentPanelsOnResize(
+    panels,
+    'p3',
+    { x: 0, y: 48.4, w: 100, h: 51.6 },
+    { x: 0, y: 40, w: 100, h: 60 },
+    { fixedGap: true }
+  );
+  assert.equal(moveWideTop.length, 2);
+  assert.equal(moveWideTop[0].patch.h, 37.6);
+  assert.equal(moveWideTop[1].patch.h, 37.6);
+});
+
+test('computeObliqueSiblingAdaptation syncs oblique vertices and mirrored edge curves', () => {
+  const panels = [
+    { id: 'd1', x: 0, y: 0, w: 58, h: 36, clipPolygon: '0 0, 100 0, 0 92', edgeCurves: '[0,0,0]' },
+    { id: 'd2', x: 0, y: 0, w: 58, h: 36, clipPolygon: '100 8, 100 100, 0 100', edgeCurves: '[0,0,0]' },
+  ];
+  const oldV = parsePolygonVertices(panels[0].clipPolygon);
+  const newV = [
+    [0, 0],
+    [100, 0],
+    [0, 76],
+  ];
+  const updates = computeObliqueSiblingAdaptation(panels, 'd1', oldV, newV, [0, -10, 0], {
+    fixedGap: true,
+  });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].id, 'd2');
+  assert.ok(updates[0].patch.clipPolygon.includes('0 84'));
+  assert.equal(updates[0].patch.edgeCurves, '[0,0,10]');
+});
+
+test('buildPanelSvgPathData and findPanelAtPoint handle curved and triangular panels', () => {
+  const path = buildPanelSvgPathData(
+    [
+      [0, 0],
+      [100, 0],
+      [0, 92],
+    ],
+    [0, 8, 0]
+  );
+  assert.ok(path.includes('Q '));
+
+  const panels = [
+    { id: 'd1', x: 0, y: 0, w: 58, h: 36, clipPolygon: '0 0, 100 0, 0 92' },
+    { id: 'd2', x: 0, y: 0, w: 58, h: 36, clipPolygon: '100 8, 100 100, 0 100' },
+  ];
+  assert.equal(findPanelAtPoint(10, 8, panels)?.id, 'd1');
+  assert.equal(findPanelAtPoint(48, 30, panels)?.id, 'd2');
+});

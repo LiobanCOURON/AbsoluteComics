@@ -24,7 +24,7 @@ function dataUrlToBytes(dataUrl) {
   return bytes;
 }
 
-export async function renderExportView(container, state) {
+export async function renderExportView(container, state, actions) {
   const ws = state.workspace;
   if (!ws) {
     container.innerHTML = `<div class="empty-state-box"><p>Sélectionnez d’abord un projet.</p></div>`;
@@ -37,6 +37,8 @@ export async function renderExportView(container, state) {
   container.innerHTML = `
     <div class="studio-subbar">
       <div class="studio-subbar-group">
+        <button type="button" class="btn btn-sm" id="btn-export-home">Accueil</button>
+        <button type="button" class="btn btn-sm" id="btn-export-board">← Atelier</button>
         <span class="studio-project-title">${escapeHtml(ws.project.title)}</span>
         <span class="meta-sep" aria-hidden="true">·</span>
         <span class="meta-line">${escapeHtml(preset.shortLabel)} · Aperçu final et exportation</span>
@@ -88,6 +90,9 @@ export async function renderExportView(container, state) {
 
   const stage = container.querySelector('#export-preview-stage');
   const statusEl = container.querySelector('#export-status');
+
+  container.querySelector('#btn-export-home')?.addEventListener('click', () => actions?.goHome());
+  container.querySelector('#btn-export-board')?.addEventListener('click', () => actions?.setView('board'));
 
   const drawPreview = async (pageId) => {
     const page = ws.pages.find((p) => p.id === pageId) || activePage;

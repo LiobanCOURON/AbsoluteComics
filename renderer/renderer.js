@@ -2,6 +2,7 @@ import { apiRequest } from './modules/api.js';
 import { showToast } from './modules/ui-helpers.js';
 import { renderProjectsView } from './modules/views/projects-view.js';
 import { renderBoardView } from './modules/views/board-view.js';
+import { renderExportView } from './modules/views/export-view.js';
 
 const state = {
   view: 'projects',
@@ -31,6 +32,8 @@ async function renderCurrentView() {
 
   if (state.view === 'board' && state.workspace) {
     renderBoardView(mainEl, state, actions);
+  } else if (state.view === 'export' && state.workspace) {
+    renderExportView(mainEl, state, actions);
   } else {
     state.view = 'projects';
     renderProjectsView(mainEl, state, actions);
@@ -138,6 +141,21 @@ const actions = {
       state.selectedPanelId = null;
       state.selectedBubbleId = null;
       state.view = nextView;
+      await renderCurrentView();
+      window.scrollTo(0, 0);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  },
+
+  async openExportProject(projectId) {
+    try {
+      const ws = await apiRequest('GET', `/api/projects/${encodeURIComponent(projectId)}`);
+      state.workspace = ws;
+      state.activePageId = ws.pages[0]?.id || null;
+      state.selectedPanelId = null;
+      state.selectedBubbleId = null;
+      state.view = 'export';
       await renderCurrentView();
       window.scrollTo(0, 0);
     } catch (err) {

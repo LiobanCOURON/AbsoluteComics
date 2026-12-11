@@ -12,6 +12,7 @@ import {
   computeRectShapeSiblingAdaptation,
   findObliqueEdgeIndex,
   findPanelAtPoint,
+  fixedGapPctForPage,
   formatCornerRadii,
   formatEdgeModes,
   formatPolygonVertices,
@@ -1226,6 +1227,9 @@ function bindBoardEvents(
 ) {
   const boardMode = state.boardMode || 'resize';
   const fixedGap = state.fixedGap !== false;
+  // Canonical fixed gap for this page: same value for every panel/direction,
+  // derived from the page gutter — never from current panel spacing.
+  const gapPct = fixedGapPctForPage(activePage);
 
   // Page tabs & top toolbar
   container.querySelector('[data-go-home]')?.addEventListener('click', () => actions.goHome());
@@ -1495,7 +1499,7 @@ function bindBoardEvents(
               verts,
               nextVerts,
               curves,
-              { fixedGap }
+              { fixedGap, gapPct }
             );
             await apiRequest(
               'PATCH',
@@ -1529,7 +1533,7 @@ function bindBoardEvents(
               panelId,
               [0, 0, 0, 0],
               radii,
-              { fixedGap }
+              { fixedGap, gapPct }
             );
             await apiRequest(
               'PATCH',
@@ -1893,6 +1897,7 @@ function bindBoardEvents(
 
         latestAdjacents = computeAdjacentPanelsOnResize(pagePanels, panelId, origRect, latestRect, {
           fixedGap,
+          gapPct,
         });
         const adjMap = new Map(latestAdjacents.map((item) => [item.id, item.patch]));
         for (const id of adjMap.keys()) touchedIds.add(id);
@@ -1963,7 +1968,7 @@ function bindBoardEvents(
           origVerts,
           latestVerts,
           curves,
-          { fixedGap }
+          { fixedGap, gapPct }
         );
         for (const u of latestSibUpdates) {
           applyLiveSiblingUpdate(container, pagePanels, u);
@@ -2040,7 +2045,7 @@ function bindBoardEvents(
           panelId,
           latestCurves,
           origRadii,
-          { fixedGap, edgeModes: origModes }
+          { fixedGap, gapPct, edgeModes: origModes }
         );
         const obliqueSibs = panel.clipPolygon
           ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
@@ -2064,7 +2069,7 @@ function bindBoardEvents(
           panelId,
           latestCurves,
           origRadii,
-          { fixedGap, edgeModes: origModes }
+          { fixedGap, gapPct, edgeModes: origModes }
         );
         const obliqueSibs = panel.clipPolygon
           ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
@@ -2112,6 +2117,7 @@ function bindBoardEvents(
       if (Math.abs(curves[idx]) <= 0.2) curves[idx] = 12;
       const rectSibs = computeRectShapeSiblingAdaptation(pagePanels, panelId, curves, radii, {
         fixedGap,
+        gapPct,
         edgeModes: modes,
       });
       const obliqueSibs = panel.clipPolygon
@@ -2189,6 +2195,7 @@ function bindBoardEvents(
         updateLiveShapeInDom(container, panel, null, null, radii);
         const adjacents = computeAdjacentPanelsOnResize(pagePanels, panelId, origRect, rect, {
           fixedGap,
+          gapPct,
         });
         for (const u of adjacents) applyLiveSiblingUpdate(container, pagePanels, u);
         const shapeSibs = computeRectShapeSiblingAdaptation(
@@ -2196,7 +2203,7 @@ function bindBoardEvents(
           panelId,
           [0, 0, 0, 0],
           radii,
-          { fixedGap }
+          { fixedGap, gapPct }
         );
         for (const u of shapeSibs) applyLiveSiblingUpdate(container, pagePanels, u);
         return { adjacents, shapeSibs };
@@ -2227,13 +2234,14 @@ function bindBoardEvents(
 
         const adjacents = computeAdjacentPanelsOnResize(pagePanels, panelId, origRect, latestRect, {
           fixedGap,
+          gapPct,
         });
         const shapeSibs = computeRectShapeSiblingAdaptation(
           pagePanels,
           panelId,
           [0, 0, 0, 0],
           latestRadii,
-          { fixedGap }
+          { fixedGap, gapPct }
         );
         const updates = mergePanelUpdates(
           [
@@ -2686,7 +2694,7 @@ function bindBoardEvents(
         verts,
         nextVerts,
         curves,
-        { fixedGap }
+        { fixedGap, gapPct }
       );
       const updates = mergePanelUpdates(
         [

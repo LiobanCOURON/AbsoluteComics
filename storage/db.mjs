@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { getFormatPreset, buildGridPanels } from '../shared/formats.mjs';
+import { fixedGapPctForPage } from '../shared/panel-geometry.mjs';
 import {
   slugifyProjectName,
   buildRelativeMediaPath,
@@ -670,7 +671,10 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
     const existing = db.prepare('SELECT * FROM panels WHERE id = ?').get(panelId);
     if (!existing) throw new Error('Case introuvable.');
 
-    const gap = 2.2;
+    const pageRow = db
+      .prepare('SELECT gutter, page_width FROM pages WHERE id = ?')
+      .get(existing.page_id);
+    const gap = fixedGapPctForPage(pageRow);
     if (mode === 'diagonal') {
       updatePanel(panelId, {
         clipPolygon: '0 0, 100 0, 0 92',

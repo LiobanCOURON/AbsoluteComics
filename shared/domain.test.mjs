@@ -27,6 +27,7 @@ import {
   computePanelShapeOverflow,
   computeRectShapeSiblingAdaptation,
   findPanelAtPoint,
+  fixedGapPctForPage,
   getInclinationDeg,
   parsePolygonVertices,
   resolveCornerShapeRect,
@@ -347,4 +348,53 @@ test('inclination helpers snap to 45 degrees and keep the cut inside the panel',
     8
   );
   assert.deepEqual(dragged[1], [40, 40]);
+});
+
+test('fixed gap is a single canonical value for all panels and directions, not the current spacing', () => {
+  const panels = [
+    { id: 'c', x: 40, y: 40, w: 20, h: 20 },
+    { id: 'e', x: 65, y: 40, w: 35, h: 20 },
+    { id: 'w', x: 0, y: 40, w: 35, h: 20 },
+    { id: 's', x: 40, y: 66, w: 20, h: 34 },
+    { id: 'n', x: 40, y: 0, w: 20, h: 34 },
+  ];
+  // Every neighbour starts 5-6% away; enlarging c on all four sides must
+  // re-place them at exactly the canonical gap (2.4), not their current gap.
+  const updates = computeAdjacentPanelsOnResize(
+    panels,
+    'c',
+    { x: 40, y: 40, w: 20, h: 20 },
+    { x: 35, y: 35, w: 30, h: 30 },
+    { fixedGap: true }
+  );
+  const byId = Object.fromEntries(updates.map((u) => [u.id, u.patch]));
+  assert.equal(byId.e.x, 67.4); // new right edge (65) + 2.4
+  assert.equal(byId.w.w, 32.6); // new left edge (35) - 2.4
+  assert.equal(byId.s.y, 67.4); // new bottom edge (65) + 2.4
+  assert.equal(byId.n.h, 32.6); // new top edge (35) - 2.4
+});
+
+test('fixed gap honours an explicit canonical gapPct in both axes', () => {
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 40, h: 40 },
+    { id: 'e', x: 45, y: 0, w: 55, h: 40 },
+    { id: 's', x: 0, y: 44, w: 40, h: 56 },
+  ];
+  const updates = computeAdjacentPanelsOnResize(
+    panels,
+    'a',
+    { x: 0, y: 0, w: 40, h: 40 },
+    { x: 0, y: 0, w: 50, h: 50 },
+    { fixedGap: true, gapPct: 1.5 }
+  );
+  const byId = Object.fromEntries(updates.map((u) => [u.id, u.patch]));
+  assert.equal(byId.e.x, 51.5);
+  assert.equal(byId.s.y, 51.5);
+});
+
+test('fixedGapPctForPage derives the canonical gap from the page gutter', () => {
+  assert.equal(fixedGapPctForPage(null), 2.4);
+  assert.equal(fixedGapPctForPage({ gutter: 24, pageWidth: 1654 }), 1.5);
+  assert.equal(fixedGapPctForPage({ gutter: 56, pageWidth: 800 }), 7);
+  assert.equal(fixedGapPctForPage({ gutter: 0, pageWidth: 800 }), 2.4);
 });

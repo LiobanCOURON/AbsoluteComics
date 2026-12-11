@@ -1,3 +1,27 @@
+/**
+ * Canonical inter-panel gap ("ecart inter-case fixe"), in page coordinates (%).
+ * Single value for every panel and every direction (top/bottom/left/right):
+ * it NEVER depends on the spacing panels happen to have when the checkbox is
+ * ticked or when a resize starts. Callers pass the page-derived value
+ * (fixedGapPctForPage); the default 2.4 matches the template layouts.
+ */
+export const FIXED_GAP_PCT = 2.4;
+
+export function resolveFixedGapPct(gapPct) {
+  const g = Number(gapPct);
+  if (!Number.isFinite(g) || g <= 0) return FIXED_GAP_PCT;
+  return round1(clamp(g, 0.5, 8));
+}
+
+/** Fixed gap (%) derived from a page's gutter (px), same rule as template layout. Accepts camelCase or snake_case page rows. */
+export function fixedGapPctForPage(page) {
+  if (!page) return FIXED_GAP_PCT;
+  const gutter = Number(page.gutter);
+  const width = Math.max(400, Number(page.pageWidth ?? page.page_width) || 400);
+  if (!Number.isFinite(gutter) || gutter <= 0) return FIXED_GAP_PCT;
+  return resolveFixedGapPct(Math.max(0.8, (gutter / width) * 100));
+}
+
 export function parsePolygonVertices(clipPolygon) {
   if (!clipPolygon) {
     return [
@@ -356,7 +380,8 @@ export function findPanelAtPoint(xPct, yPct, panels) {
 }
 
 /**
- * Adapts adjacent ("collées") panels when one panel is resized, preserving inter-panel gap.
+ * Adapts adjacent ("collées") panels when one panel is resized, enforcing the
+ * single canonical fixed gap (gapPct, same value in all four directions).
  * Rule ("s'adapte au plus grand"):
  * If two panels share an edge against one larger neighbor, shrinking one of the two
  * does NOT pull/affect the larger neighbor because the neighbor stays aligned to the
@@ -367,9 +392,14 @@ export function computeAdjacentPanelsOnResize(
   resizedPanelId,
   oldRect,
   newRect,
-  { fixedGap = true, minSize = 8, maxGap = 6.5 } = {}
+  { fixedGap = true, gapPct = FIXED_GAP_PCT, minSize = 8, maxGap = 6.5 } = {}
 ) {
   if (!fixedGap) return [];
+
+  // Single canonical gap for every panel and every direction (east/west/
+  // south/north): never the spacing this pair happens to have right now.
+  const GAP = resolveFixedGapPct(gapPct);
+  const detectMax = Math.max(maxGap, GAP + 1.5);
 
   const updates = new Map();
   const getCurrent = (p) => updates.get(p.id) || { x: p.x, y: p.y, w: p.w, h: p.h };
@@ -386,17 +416,16 @@ export function computeAdjacentPanelsOnResize(
     const rightNeighbors = panels.filter((b) => {
       if (b.id === resizedPanelId) return false;
       const gap = b.x - oldRight;
-      return gap >= -0.5 && gap <= maxGap && overlap1D(oldRect.y, oldBottom, b.y, b.y + b.h);
+      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.y, oldBottom, b.y, b.y + b.h);
     });
 
     for (const b of rightNeighbors) {
       const curB = getCurrent(b);
-      const gap = b.x - oldRight;
       const leftSiblings = panels.filter((s) => {
         if (s.id === b.id) return false;
         const sRight = s.x + s.w;
         return (
-          Math.abs(b.x - sRight - gap) <= 1.5 &&
+          Math.abs(b.x - sRight - GAP) <= 1.5 &&
           overlap1D(b.y, b.y + b.h, s.y, s.y + s.h)
         );
       });
@@ -405,7 +434,7 @@ export function computeAdjacentPanelsOnResize(
         return Math.max(acc, edge);
       }, newRight);
 
-      const targetX = clamp(round1(maxExtent + gap), 0, b.x + b.w - minSize);
+      const targetX = clamp(round1(maxExtent + GAP), 0, b.x + b.w - minSize);
       const targetW = round1(b.x + b.w - targetX);
       if (Math.abs(targetX - curB.x) > 0.05 || Math.abs(targetW - curB.w) > 0.05) {
         updates.set(b.id, { ...curB, x: targetX, w: Math.max(minSize, targetW) });
@@ -419,17 +448,16 @@ export function computeAdjacentPanelsOnResize(
       if (b.id === resizedPanelId) return false;
       const bRight = b.x + b.w;
       const gap = oldRect.x - bRight;
-      return gap >= -0.5 && gap <= maxGap && overlap1D(oldRect.y, oldBottom, b.y, b.y + b.h);
+      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.y, oldBottom, b.y, b.y + b.h);
     });
 
     for (const b of leftNeighbors) {
       const curB = getCurrent(b);
       const bRight = b.x + b.w;
-      const gap = oldRect.x - bRight;
       const rightSiblings = panels.filter((s) => {
         if (s.id === b.id) return false;
         return (
-          Math.abs(s.x - bRight - gap) <= 1.5 &&
+          Math.abs(s.x - bRight - GAP) <= 1.5 &&
           overlap1D(b.y, b.y + b.h, s.y, s.y + s.h)
         );
       });
@@ -438,7 +466,7 @@ export function computeAdjacentPanelsOnResize(
         return Math.min(acc, edge);
       }, newRect.x);
 
-      const targetRight = clamp(round1(minExtent - gap), b.x + minSize, 100);
+      const targetRight = clamp(round1(minExtent - GAP), b.x + minSize, 100);
       const targetW = round1(targetRight - b.x);
       if (Math.abs(targetW - curB.w) > 0.05) {
         updates.set(b.id, { ...curB, w: Math.max(minSize, targetW) });
@@ -451,17 +479,16 @@ export function computeAdjacentPanelsOnResize(
     const bottomNeighbors = panels.filter((b) => {
       if (b.id === resizedPanelId) return false;
       const gap = b.y - oldBottom;
-      return gap >= -0.5 && gap <= maxGap && overlap1D(oldRect.x, oldRight, b.x, b.x + b.w);
+      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.x, oldRight, b.x, b.x + b.w);
     });
 
     for (const b of bottomNeighbors) {
       const curB = getCurrent(b);
-      const gap = b.y - oldBottom;
       const topSiblings = panels.filter((s) => {
         if (s.id === b.id) return false;
         const sBottom = s.y + s.h;
         return (
-          Math.abs(b.y - sBottom - gap) <= 1.5 &&
+          Math.abs(b.y - sBottom - GAP) <= 1.5 &&
           overlap1D(b.x, b.x + b.w, s.x, s.x + s.w)
         );
       });
@@ -470,7 +497,7 @@ export function computeAdjacentPanelsOnResize(
         return Math.max(acc, edge);
       }, newBottom);
 
-      const targetY = clamp(round1(maxExtent + gap), 0, b.y + b.h - minSize);
+      const targetY = clamp(round1(maxExtent + GAP), 0, b.y + b.h - minSize);
       const targetH = round1(b.y + b.h - targetY);
       if (Math.abs(targetY - curB.y) > 0.05 || Math.abs(targetH - curB.h) > 0.05) {
         updates.set(b.id, { ...curB, y: targetY, h: Math.max(minSize, targetH) });
@@ -484,17 +511,16 @@ export function computeAdjacentPanelsOnResize(
       if (b.id === resizedPanelId) return false;
       const bBottom = b.y + b.h;
       const gap = oldRect.y - bBottom;
-      return gap >= -0.5 && gap <= maxGap && overlap1D(oldRect.x, oldRight, b.x, b.x + b.w);
+      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.x, oldRight, b.x, b.x + b.w);
     });
 
     for (const b of topNeighbors) {
       const curB = getCurrent(b);
       const bBottom = b.y + b.h;
-      const gap = oldRect.y - bBottom;
       const bottomSiblings = panels.filter((s) => {
         if (s.id === b.id) return false;
         return (
-          Math.abs(s.y - bBottom - gap) <= 1.5 &&
+          Math.abs(s.y - bBottom - GAP) <= 1.5 &&
           overlap1D(b.x, b.x + b.w, s.x, s.x + s.w)
         );
       });
@@ -503,7 +529,7 @@ export function computeAdjacentPanelsOnResize(
         return Math.min(acc, edge);
       }, newRect.y);
 
-      const targetBottom = clamp(round1(minExtent - gap), b.y + minSize, 100);
+      const targetBottom = clamp(round1(minExtent - GAP), b.y + minSize, 100);
       const targetH = round1(targetBottom - b.y);
       if (Math.abs(targetH - curB.h) > 0.05) {
         updates.set(b.id, { ...curB, h: Math.max(minSize, targetH) });
@@ -760,9 +786,10 @@ export function computeRectShapeSiblingAdaptation(
   editedPanelId,
   newCurves,
   newCornerRadii,
-  { fixedGap = true, maxGap = 6.5, edgeModes = null } = {}
+  { fixedGap = true, gapPct = FIXED_GAP_PCT, maxGap = 6.5, edgeModes = null } = {}
 ) {
   if (!fixedGap) return [];
+  const detectMax = Math.max(maxGap, resolveFixedGapPct(gapPct) + 1.5);
   const edited = panels.find((p) => p.id === editedPanelId);
   if (!edited) return [];
 
@@ -821,7 +848,7 @@ export function computeRectShapeSiblingAdaptation(
     const gapAbove = edited.y - bBottom;
 
     // Neighbour on the right: A TR/BR -> B TL/BL
-    if (gapRight >= -0.5 && gapRight <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
+    if (gapRight >= -0.5 && gapRight <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 3, -curves[1]);
       setMode(entry, 3, modes[1]);
@@ -829,7 +856,7 @@ export function computeRectShapeSiblingAdaptation(
       setCorner(entry, 3, mirrorCorner(radii[2]));
     }
     // Neighbour on the left: A TL/BL -> B TR/BR
-    if (gapLeft >= -0.5 && gapLeft <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
+    if (gapLeft >= -0.5 && gapLeft <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 1, -curves[3]);
       setMode(entry, 1, modes[3]);
@@ -837,7 +864,7 @@ export function computeRectShapeSiblingAdaptation(
       setCorner(entry, 2, mirrorCorner(radii[3]));
     }
     // Neighbour below: A BL/BR -> B TL/TR
-    if (gapBelow >= -0.5 && gapBelow <= maxGap && overlap(edited.x, right, b.x, bRight)) {
+    if (gapBelow >= -0.5 && gapBelow <= detectMax && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 0, -curves[2]);
       setMode(entry, 0, modes[2]);
@@ -845,7 +872,7 @@ export function computeRectShapeSiblingAdaptation(
       setCorner(entry, 1, mirrorCorner(radii[2]));
     }
     // Neighbour above: A TL/TR -> B BL/BR
-    if (gapAbove >= -0.5 && gapAbove <= maxGap && overlap(edited.x, right, b.x, bRight)) {
+    if (gapAbove >= -0.5 && gapAbove <= detectMax && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 2, -curves[0]);
       setMode(entry, 2, modes[0]);

@@ -1597,15 +1597,15 @@ function bindBoardEvents(
     const h = type === 'caption' ? 9 : 12;
     const x =
       xPct !== undefined
-        ? Math.max(2, Math.min(100 - w, Math.round((xPct - w / 2) * 10) / 10))
+        ? Math.max(-w + 6, Math.min(94, Math.round((xPct - w / 2) * 10) / 10))
         : selectedPanel
-        ? Math.min(100 - w, selectedPanel.x + 4)
+        ? Math.min(94, selectedPanel.x + 4)
         : 22;
     const y =
       yPct !== undefined
-        ? Math.max(2, Math.min(100 - h, Math.round((yPct - h / 2) * 10) / 10))
+        ? Math.max(-h + 3, Math.min(97, Math.round((yPct - h / 2) * 10) / 10))
         : selectedPanel
-        ? Math.min(100 - h, selectedPanel.y + 4)
+        ? Math.min(97, selectedPanel.y + 4)
         : 18;
 
     const hitPanel =
@@ -1740,8 +1740,10 @@ function bindBoardEvents(
           const dxPct = ((me.clientX - startX) / panelPxW) * 140;
           const dyPct = ((me.clientY - startY) / panelPxH) * 140;
           if (Math.abs(me.clientX - startX) > 3 || Math.abs(me.clientY - startY) > 3) moved = true;
-          latestOffX = Math.max(-100, Math.min(100, Math.round((origOffX - dxPct) * 10) / 10));
-          latestOffY = Math.max(-100, Math.min(100, Math.round((origOffY - dyPct) * 10) / 10));
+          // ±260 dépasse object-position 0–100 % : l'image peut sortir partiellement
+          // du cadre (rognée par la case), laissant une zone vide du fond de la case.
+          latestOffX = Math.max(-260, Math.min(260, Math.round((origOffX - dxPct) * 10) / 10));
+          latestOffY = Math.max(-260, Math.min(260, Math.round((origOffY - dyPct) * 10) / 10));
           if (imgEl) {
             imgEl.style.objectPosition = `${50 + latestOffX / 2}% ${50 + latestOffY / 2}%`;
           }
@@ -1800,10 +1802,10 @@ function bindBoardEvents(
           const lockedBubbles = pageBubbles.filter((b) => b.panelId === panelId && b.positionLocked);
           for (const b of lockedBubbles) {
             await apiRequest('PATCH', `/api/bubbles/${encodeURIComponent(b.id)}`, {
-              x: Math.max(0, Math.min(100 - b.w, Math.round((b.x + dx) * 10) / 10)),
-              y: Math.max(0, Math.min(100 - b.h, Math.round((b.y + dy) * 10) / 10)),
-              tailX: Math.max(0, Math.min(100, Math.round((b.tailX + dx) * 10) / 10)),
-              tailY: Math.max(0, Math.min(100, Math.round((b.tailY + dy) * 10) / 10)),
+              x: Math.max(-b.w + 6, Math.min(94, Math.round((b.x + dx) * 10) / 10)),
+              y: Math.max(-b.h + 3, Math.min(97, Math.round((b.y + dy) * 10) / 10)),
+              tailX: Math.max(-10, Math.min(110, Math.round((b.tailX + dx) * 10) / 10)),
+              tailY: Math.max(-10, Math.min(110, Math.round((b.tailY + dy) * 10) / 10)),
             });
           }
           actions.selectPanel(panelId, false);
@@ -2318,8 +2320,10 @@ function bindBoardEvents(
         const dx = ((me.clientX - startX) / contentW) * 100;
         const dy = ((me.clientY - startY) / contentH) * 100;
         if (Math.abs(dx) > 0.3 || Math.abs(dy) > 0.3) moved = true;
-        latestX = Math.max(0, Math.min(100 - bubble.w, Math.round((origX + dx) * 10) / 10));
-        latestY = Math.max(0, Math.min(100 - bubble.h, Math.round((origY + dy) * 10) / 10));
+        // Les bulles ne sont pas rognées : elles peuvent déborder hors de leur case
+        // (et même hors planche), tant qu'une partie reste visible.
+        latestX = Math.max(-bubble.w + 6, Math.min(94, Math.round((origX + dx) * 10) / 10));
+        latestY = Math.max(-bubble.h + 3, Math.min(97, Math.round((origY + dy) * 10) / 10));
         el.style.left = `${latestX}%`;
         el.style.top = `${latestY}%`;
       };
@@ -2370,8 +2374,8 @@ function bindBoardEvents(
       const onMove = (me) => {
         const dw = ((me.clientX - startX) / contentW) * 100;
         const dh = ((me.clientY - startY) / contentH) * 100;
-        latestW = Math.max(10, Math.min(100 - bubble.x, Math.round((bubble.w + dw) * 10) / 10));
-        latestH = Math.max(5, Math.min(100 - bubble.y, Math.round((bubble.h + dh) * 10) / 10));
+        latestW = Math.max(10, Math.min(120, Math.round((bubble.w + dw) * 10) / 10));
+        latestH = Math.max(5, Math.min(120, Math.round((bubble.h + dh) * 10) / 10));
         bEl.style.width = `${latestW}%`;
         bEl.style.height = `${latestH}%`;
       };

@@ -330,10 +330,13 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
           drawH = drawW / imgRatio;
         }
       }
-      const offX = ((Number(panel.imageOffsetX || 0) / 100) * pw) / 2;
-      const offY = ((Number(panel.imageOffsetY || 0) / 100) * ph) / 2;
-      const dx = px + (pw - drawW) / 2 + offX;
-      const dy = py + (ph - drawH) / 2 + offY;
+      // Même formule qu'object-position en CSS (50 % + offset/2) : le rendu exporté
+      // suit le déplacement de l'atelier, y compris les sorties partielles hors cadre
+      // (l'image est rognée par le clip de la case, le fond reste visible).
+      const posXPct = (50 + Number(panel.imageOffsetX || 0) / 2) / 100;
+      const posYPct = (50 + Number(panel.imageOffsetY || 0) / 2) / 100;
+      const dx = px + (pw - drawW) * posXPct;
+      const dy = py + (ph - drawH) * posYPct;
       ctx.drawImage(img, dx, dy, drawW, drawH);
       ctx.filter = 'none';
 

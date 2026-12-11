@@ -741,10 +741,12 @@ button {
   background: var(--bg-surface);
   border-bottom: 1.5px solid var(--border-ink);
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-start;
   gap: 12px;
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .board-brand {
@@ -802,10 +804,24 @@ button {
 
 .board-tools-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
-  padding-bottom: 6px;
+  margin-left: auto;
+  padding-bottom: 0;
+  flex-shrink: 0;
+}
+
+.board-page-bar .btn,
+.board-page-bar .segmented button,
+.board-page-bar select,
+.board-page-bar .toolbar-checkbox {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#board-template-select {
+  max-width: 215px;
 }
 
 /* 4-Column Sketchbook Studio matching attached mockup */

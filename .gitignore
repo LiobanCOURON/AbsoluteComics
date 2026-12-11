@@ -1,0 +1,12 @@
+node_modules/
+release/
+dist/
+out/
+
+*.log
+.env
+.DS_Store
+Thumbs.db
+
+# Données locales de l'application (jamais versionnées)
+data/

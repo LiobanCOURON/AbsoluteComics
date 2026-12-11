@@ -1,0 +1,37 @@
+{
+  "name": "absolute-comics",
+  "version": "0.1.0",
+  "description": "Application Electron standalone de création et d'édition de BD, comics, manga et webtoons, assistée par IA générative (LLM et images).",
+  "main": "main.js",
+  "author": "lioban.couron",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win",
+    "dist": "electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "com.absolutecomics.app",
+    "productName": "Absolute Comics",
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}

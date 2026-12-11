@@ -445,6 +445,10 @@ export function findPanelAtPoint(xPct, yPct, panels) {
  * If two panels share an edge against one larger neighbor, shrinking one of the two
  * does NOT pull/affect the larger neighbor because the neighbor stays aligned to the
  * maximum extent of all panels sharing that boundary.
+ * Propagation: the adapted set is NOT limited to panels overlapping the resized
+ * panel. Recruitment chains along the whole moved boundary line, so an entire
+ * gutter line follows the edge (p2 -> p5 -> p6 in a 3x2 grid). Panels beyond
+ * the line never move, because adaptation keeps each panel's far edge fixed.
  */
 export function computeAdjacentPanelsOnResize(
   panels,
@@ -465,6 +469,53 @@ export function computeAdjacentPanelsOnResize(
 
   const overlap1D = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1) > 1.5;
 
+  // Recruits every panel to adapt for one moved edge. Seeds are the panels
+  // directly facing the resized panel (near edge within detectMax of the moved
+  // edge AND perpendicular overlap with it). The boundary's perpendicular span
+  // then grows by chaining panels sitting on the same line whose extent lies
+  // within one canonical gap of it, so panels aligned with an adapting
+  // neighbor follow too (in a 3x2 grid, stretching p1's east edge moves
+  // p2 AND the whole right column p5, p6). Only the far side of the line is
+  // recruited: adaptation keeps far edges fixed, so one pass is enough.
+  const recruitLinePanels = (gapToMovedEdge, perpExtent, seedExtent) => {
+    const isOnLine = (b) => {
+      const gap = gapToMovedEdge(b);
+      // Negative gaps (the panel already overlaps the moved edge) stay within
+      // the band too: expanding then pushes the intruding panel back out to
+      // the canonical gap instead of freezing the overlap forever.
+      return gap >= -detectMax && gap <= detectMax;
+    };
+    const recruited = [];
+    const recruitedIds = new Set();
+    const span = { lo: Infinity, hi: -Infinity };
+    const addPanel = (b) => {
+      recruited.push(b);
+      recruitedIds.add(b.id);
+      const [plo, phi] = perpExtent(b);
+      span.lo = Math.min(span.lo, plo);
+      span.hi = Math.max(span.hi, phi);
+    };
+    for (const b of panels) {
+      if (b.id === resizedPanelId || !isOnLine(b)) continue;
+      const [plo, phi] = perpExtent(b);
+      if (overlap1D(seedExtent[0], seedExtent[1], plo, phi)) addPanel(b);
+    }
+    let added = true;
+    while (added) {
+      added = false;
+      for (const b of panels) {
+        if (b.id === resizedPanelId || recruitedIds.has(b.id) || !isOnLine(b)) continue;
+        const [plo, phi] = perpExtent(b);
+        const distance = Math.max(0, Math.max(span.lo, plo) - Math.min(span.hi, phi));
+        if (distance <= GAP + 1.5) {
+          addPanel(b);
+          added = true;
+        }
+      }
+    }
+    return recruited;
+  };
+
   const oldRight = oldRect.x + oldRect.w;
   const newRight = newRect.x + newRect.w;
   const oldBottom = oldRect.y + oldRect.h;
@@ -472,11 +523,11 @@ export function computeAdjacentPanelsOnResize(
 
   // 1. East edge moved (oldRight -> newRight)
   if (Math.abs(newRight - oldRight) > 0.05) {
-    const rightNeighbors = panels.filter((b) => {
-      if (b.id === resizedPanelId) return false;
-      const gap = b.x - oldRight;
-      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.y, oldBottom, b.y, b.y + b.h);
-    });
+    const rightNeighbors = recruitLinePanels(
+      (b) => b.x - oldRight,
+      (b) => [b.y, b.y + b.h],
+      [oldRect.y, oldBottom]
+    );
 
     for (const b of rightNeighbors) {
       const curB = getCurrent(b);
@@ -503,12 +554,11 @@ export function computeAdjacentPanelsOnResize(
 
   // 2. West edge moved (oldRect.x -> newRect.x)
   if (Math.abs(newRect.x - oldRect.x) > 0.05) {
-    const leftNeighbors = panels.filter((b) => {
-      if (b.id === resizedPanelId) return false;
-      const bRight = b.x + b.w;
-      const gap = oldRect.x - bRight;
-      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.y, oldBottom, b.y, b.y + b.h);
-    });
+    const leftNeighbors = recruitLinePanels(
+      (b) => oldRect.x - (b.x + b.w),
+      (b) => [b.y, b.y + b.h],
+      [oldRect.y, oldBottom]
+    );
 
     for (const b of leftNeighbors) {
       const curB = getCurrent(b);
@@ -535,11 +585,11 @@ export function computeAdjacentPanelsOnResize(
 
   // 3. South edge moved (oldBottom -> newBottom)
   if (Math.abs(newBottom - oldBottom) > 0.05) {
-    const bottomNeighbors = panels.filter((b) => {
-      if (b.id === resizedPanelId) return false;
-      const gap = b.y - oldBottom;
-      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.x, oldRight, b.x, b.x + b.w);
-    });
+    const bottomNeighbors = recruitLinePanels(
+      (b) => b.y - oldBottom,
+      (b) => [b.x, b.x + b.w],
+      [oldRect.x, oldRight]
+    );
 
     for (const b of bottomNeighbors) {
       const curB = getCurrent(b);
@@ -566,12 +616,11 @@ export function computeAdjacentPanelsOnResize(
 
   // 4. North edge moved (oldRect.y -> newRect.y)
   if (Math.abs(newRect.y - oldRect.y) > 0.05) {
-    const topNeighbors = panels.filter((b) => {
-      if (b.id === resizedPanelId) return false;
-      const bBottom = b.y + b.h;
-      const gap = oldRect.y - bBottom;
-      return gap >= -0.5 && gap <= detectMax && overlap1D(oldRect.x, oldRight, b.x, b.x + b.w);
-    });
+    const topNeighbors = recruitLinePanels(
+      (b) => oldRect.y - (b.y + b.h),
+      (b) => [b.x, b.x + b.w],
+      [oldRect.x, oldRight]
+    );
 
     for (const b of topNeighbors) {
       const curB = getCurrent(b);
@@ -907,7 +956,9 @@ export function computeRectShapeSiblingAdaptation(
     const gapAbove = edited.y - bBottom;
 
     // Neighbour on the right: A TR/BR -> B TL/BL
-    if (gapRight >= -0.5 && gapRight <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
+    // (negative gaps = the neighbour already overlaps the edited panel; it is
+    // kept in the band so shapes stay mirrored there too)
+    if (gapRight >= -detectMax && gapRight <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 3, -curves[1]);
       setMode(entry, 3, modes[1]);
@@ -915,7 +966,7 @@ export function computeRectShapeSiblingAdaptation(
       setCorner(entry, 3, mirrorCorner(radii[2]));
     }
     // Neighbour on the left: A TL/BL -> B TR/BR
-    if (gapLeft >= -0.5 && gapLeft <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
+    if (gapLeft >= -detectMax && gapLeft <= detectMax && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 1, -curves[3]);
       setMode(entry, 1, modes[3]);
@@ -923,7 +974,7 @@ export function computeRectShapeSiblingAdaptation(
       setCorner(entry, 2, mirrorCorner(radii[3]));
     }
     // Neighbour below: A BL/BR -> B TL/TR
-    if (gapBelow >= -0.5 && gapBelow <= detectMax && overlap(edited.x, right, b.x, bRight)) {
+    if (gapBelow >= -detectMax && gapBelow <= detectMax && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 0, -curves[2]);
       setMode(entry, 0, modes[2]);
@@ -931,7 +982,7 @@ export function computeRectShapeSiblingAdaptation(
       setCorner(entry, 1, mirrorCorner(radii[2]));
     }
     // Neighbour above: A TL/TR -> B BL/BR
-    if (gapAbove >= -0.5 && gapAbove <= detectMax && overlap(edited.x, right, b.x, bRight)) {
+    if (gapAbove >= -detectMax && gapAbove <= detectMax && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 2, -curves[0]);
       setMode(entry, 2, modes[0]);

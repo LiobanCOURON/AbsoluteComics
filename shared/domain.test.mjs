@@ -232,6 +232,102 @@ test('computeAdjacentPanelsOnResize adapts adjacent panels and uses max extent f
   assert.equal(moveWideTop[1].patch.h, 37.6);
 });
 
+test('computeAdjacentPanelsOnResize propagates along the whole gutter line (3x2 grid)', () => {
+  const G = 2.4;
+  const w = (100 - G) / 2;
+  const h = (100 - 2 * G) / 3;
+  const panels = [
+    { id: 'p1', x: 0, y: 0, w, h },
+    { id: 'p2', x: w + G, y: 0, w, h },
+    { id: 'p4', x: 0, y: h + G, w, h },
+    { id: 'p5', x: w + G, y: h + G, w, h },
+    { id: 'p3', x: 0, y: 2 * (h + G), w, h },
+    { id: 'p6', x: w + G, y: 2 * (h + G), w, h },
+  ];
+
+  // Expanding p1's east edge by +5 must shift the whole right column (p2, p5,
+  // p6) to keep the canonical gap with the moved edge; each keeps its far
+  // (right) edge on the page margin. The near-side column (p4, p3) must not move.
+  const east = computeAdjacentPanelsOnResize(
+    panels,
+    'p1',
+    { x: 0, y: 0, w, h },
+    { x: 0, y: 0, w: w + 5, h },
+    { fixedGap: true }
+  );
+  assert.deepEqual(
+    east.map((u) => u.id).sort(),
+    ['p2', 'p5', 'p6']
+  );
+  for (const u of east) {
+    assert.equal(u.patch.x, Math.round((w + 5 + G) * 10) / 10);
+    assert.equal(Math.round((u.patch.x + u.patch.w) * 10) / 10, 100);
+  }
+
+  // Same propagation along a horizontal gutter line: expanding p1's south edge
+  // shifts the row directly below it (p4, p5), far edges (bottoms) preserved.
+  // Row 3 (p3, p6) sits beyond the moved line and must not move.
+  const south = computeAdjacentPanelsOnResize(
+    panels,
+    'p1',
+    { x: 0, y: 0, w, h },
+    { x: 0, y: 0, w, h: h + 5 },
+    { fixedGap: true }
+  );
+  assert.deepEqual(
+    south.map((u) => u.id).sort(),
+    ['p4', 'p5']
+  );
+  for (const u of south) {
+    assert.equal(u.patch.y, Math.round((h + 5 + G) * 10) / 10);
+    const oldBottom = Math.round(((h + G) + h) * 10) / 10;
+    assert.ok(Math.abs(u.patch.y + u.patch.h - oldBottom) <= 0.11);
+  }
+});
+
+test('computeAdjacentPanelsOnResize pushes back panels already overlapping the moved edge', () => {
+  // Real-page situation: the resized panel's bottom edge sits 5.4% INSIDE the
+  // neighbour below (canonical gap 1.5). Expanding south must push that
+  // neighbour — and the panel aligned with it — back out to the canonical gap.
+  const panels = [
+    { id: 'a', x: 58, y: 38, w: 42, h: 22 },
+    { id: 'b', x: 51, y: 54.6, w: 49, h: 45.4 },
+    { id: 'c', x: 0, y: 54.6, w: 49.3, h: 45.4 },
+  ];
+  const south = computeAdjacentPanelsOnResize(
+    panels,
+    'a',
+    { x: 58, y: 38, w: 42, h: 22 },
+    { x: 58, y: 38, w: 42, h: 24 },
+    { fixedGap: true, gapPct: 1.5 }
+  );
+  assert.deepEqual(
+    south.map((u) => u.id).sort(),
+    ['b', 'c']
+  );
+  for (const u of south) {
+    assert.equal(u.patch.y, 63.5);
+  }
+
+  // Same repair on a vertical edge: b starts 4% inside a's east edge.
+  const pair = [
+    { id: 'a', x: 0, y: 0, w: 50, h: 40 },
+    { id: 'b', x: 46, y: 0, w: 30, h: 40 },
+  ];
+  const east = computeAdjacentPanelsOnResize(
+    pair,
+    'a',
+    { x: 0, y: 0, w: 50, h: 40 },
+    { x: 0, y: 0, w: 52, h: 40 },
+    { fixedGap: true, gapPct: 1.5 }
+  );
+  assert.deepEqual(
+    east.map((u) => u.id),
+    ['b']
+  );
+  assert.equal(east[0].patch.x, 53.5);
+});
+
 test('computeObliqueSiblingAdaptation syncs oblique vertices and mirrored edge curves', () => {
   const panels = [
     { id: 'd1', x: 0, y: 0, w: 58, h: 36, clipPolygon: '0 0, 100 0, 0 92', edgeCurves: '[0,0,0]' },

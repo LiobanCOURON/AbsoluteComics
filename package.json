@@ -6,6 +6,7 @@
   "author": "lioban.couron",
   "license": "MIT",
   "scripts": {
+    "dev": "node dev-server.js",
     "start": "electron .",
     "build": "electron-builder --win",
     "dist": "electron-builder --win"

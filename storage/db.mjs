@@ -211,15 +211,61 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
     if (!existing) throw new Error('Projet introuvable.');
 
     const title = patch.title !== undefined ? String(patch.title).trim() || existing.title : existing.title;
-    const format = patch.format !== undefined ? getFormatPreset(patch.format).id : existing.format;
+    const formatChanged = patch.format !== undefined && patch.format !== existing.format;
+    const preset = getFormatPreset(
+      patch.format !== undefined ? patch.format : existing.format
+    );
+    const format = preset.id;
     const readingDirection =
-      patch.readingDirection !== undefined ? patch.readingDirection : existing.reading_direction;
-    const pageWidth = patch.pageWidth !== undefined ? Number(patch.pageWidth) : existing.page_width;
-    const pageHeight = patch.pageHeight !== undefined ? Number(patch.pageHeight) : existing.page_height;
-    const margin = patch.margin !== undefined ? Number(patch.margin) : existing.margin;
-    const gutter = patch.gutter !== undefined ? Number(patch.gutter) : existing.gutter;
-    const grayscale = patch.grayscale !== undefined ? (patch.grayscale ? 1 : 0) : existing.grayscale;
-    const screentone = patch.screentone !== undefined ? (patch.screentone ? 1 : 0) : existing.screentone;
+      patch.readingDirection !== undefined
+        ? patch.readingDirection
+        : formatChanged
+        ? preset.readingDirection
+        : existing.reading_direction;
+    const pageWidth =
+      patch.pageWidth !== undefined
+        ? Number(patch.pageWidth)
+        : formatChanged
+        ? preset.pageWidth
+        : existing.page_width;
+    const pageHeight =
+      patch.pageHeight !== undefined
+        ? Number(patch.pageHeight)
+        : formatChanged
+        ? preset.pageHeight
+        : existing.page_height;
+    const margin =
+      patch.margin !== undefined
+        ? Number(patch.margin)
+        : formatChanged
+        ? preset.margin
+        : existing.margin;
+    const gutter =
+      patch.gutter !== undefined
+        ? Number(patch.gutter)
+        : formatChanged
+        ? preset.gutter
+        : existing.gutter;
+    const grayscale =
+      patch.grayscale !== undefined
+        ? patch.grayscale
+          ? 1
+          : 0
+        : formatChanged
+        ? preset.grayscale
+          ? 1
+          : 0
+        : existing.grayscale;
+    const screentone =
+      patch.screentone !== undefined
+        ? patch.screentone
+          ? 1
+          : 0
+        : formatChanged
+        ? preset.screentone
+          ? 1
+          : 0
+        : existing.screentone;
     const synopsis = patch.synopsis !== undefined ? String(patch.synopsis) : existing.synopsis;
     const coverMediaId =
       patch.coverMediaId !== undefined ? patch.coverMediaId : existing.cover_media_id;
@@ -245,6 +291,13 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       nowIso(),
       projectId
     );
+
+    if (formatChanged) {
+      db.prepare(
+        `UPDATE pages SET page_width = ?, page_height = ?, margin = ?, gutter = ?
+         WHERE chapter_id IN (SELECT id FROM chapters WHERE project_id = ?)`
+      ).run(pageWidth, pageHeight, margin, gutter, projectId);
+    }
 
     return getProjectWorkspace(projectId);
   }
@@ -404,10 +457,11 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
 
     const insertStmt = db.prepare(
       `INSERT INTO panels (
-        id, page_id, sort_order, x, y, w, h, clip_polygon, edge_curves, border_width, border_radius,
+        id, page_id, sort_order, x, y, w, h, clip_polygon, edge_curves, corner_radii,
+        border_width, border_radius,
         script_text, image_prompt, negative_prompt, media_id, media_anchor,
         image_fit, image_zoom, image_offset_x, image_offset_y, seed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     rects.forEach((rect, idx) => {
@@ -422,6 +476,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
         rect.h,
         rect.clipPolygon || null,
         rect.edgeCurves || null,
+        prev ? prev.corner_radii : null,
         prev ? prev.border_width : 2.5,
         prev ? prev.border_radius : 2,
         prev ? prev.script_text : '',
@@ -457,10 +512,11 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
 
     db.prepare(
       `INSERT INTO panels (
-        id, page_id, sort_order, x, y, w, h, clip_polygon, edge_curves, border_width, border_radius,
+        id, page_id, sort_order, x, y, w, h, clip_polygon, edge_curves, corner_radii,
+        border_width, border_radius,
         script_text, image_prompt, negative_prompt, media_id, media_anchor,
         image_fit, image_zoom, image_offset_x, image_offset_y, seed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       pageId,
@@ -471,6 +527,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       Number(panelData.h ?? 34),
       panelData.clipPolygon ?? null,
       panelData.edgeCurves ?? null,
+      panelData.cornerRadii ?? null,
       Number(panelData.borderWidth ?? 2.5),
       Number(panelData.borderRadius ?? 2),
       String(panelData.scriptText ?? ''),
@@ -523,6 +580,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       h: patch.h !== undefined ? Math.max(5, Number(patch.h)) : existing.h,
       clip_polygon: patch.clipPolygon !== undefined ? patch.clipPolygon : existing.clip_polygon,
       edge_curves: patch.edgeCurves !== undefined ? patch.edgeCurves : existing.edge_curves,
+      corner_radii: patch.cornerRadii !== undefined ? patch.cornerRadii : existing.corner_radii,
       border_width:
         patch.borderWidth !== undefined ? Number(patch.borderWidth) : existing.border_width,
       border_radius:
@@ -545,7 +603,8 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
 
     db.prepare(
       `UPDATE panels SET
-        sort_order = ?, x = ?, y = ?, w = ?, h = ?, clip_polygon = ?, edge_curves = ?, border_width = ?, border_radius = ?,
+        sort_order = ?, x = ?, y = ?, w = ?, h = ?, clip_polygon = ?, edge_curves = ?, corner_radii = ?,
+        border_width = ?, border_radius = ?,
         script_text = ?, image_prompt = ?, negative_prompt = ?, media_id = ?, media_anchor = ?,
         image_fit = ?, image_zoom = ?, image_offset_x = ?, image_offset_y = ?, seed = ?
       WHERE id = ?`
@@ -557,6 +616,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       fields.h,
       fields.clip_polygon,
       fields.edge_curves,
+      fields.corner_radii,
       fields.border_width,
       fields.border_radius,
       fields.script_text,
@@ -608,7 +668,11 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
 
     const gap = 2.2;
     if (mode === 'diagonal') {
-      updatePanel(panelId, { clipPolygon: '0 0, 100 0, 0 92', edgeCurves: null });
+      updatePanel(panelId, {
+        clipPolygon: '0 0, 100 0, 0 92',
+        edgeCurves: null,
+        cornerRadii: null,
+      });
       const second = createPanel(existing.page_id, {
         x: existing.x,
         y: existing.y,
@@ -624,7 +688,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
 
     if (mode === 'horizontal') {
       const halfH = Math.max(8, Math.round(((existing.h - gap) / 2) * 10) / 10);
-      updatePanel(panelId, { h: halfH, clipPolygon: null, edgeCurves: null });
+      updatePanel(panelId, { h: halfH, clipPolygon: null, edgeCurves: null, cornerRadii: null });
       return createPanel(existing.page_id, {
         x: existing.x,
         y: Math.round((existing.y + halfH + gap) * 10) / 10,
@@ -636,7 +700,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
     }
 
     const halfW = Math.max(8, Math.round(((existing.w - gap) / 2) * 10) / 10);
-    updatePanel(panelId, { w: halfW, clipPolygon: null, edgeCurves: null });
+    updatePanel(panelId, { w: halfW, clipPolygon: null, edgeCurves: null, cornerRadii: null });
     return createPanel(existing.page_id, {
       x: Math.round((existing.x + halfW + gap) * 10) / 10,
       y: existing.y,
@@ -1003,6 +1067,7 @@ function initSchema(db) {
       h REAL NOT NULL,
       clip_polygon TEXT,
       edge_curves TEXT,
+      corner_radii TEXT,
       border_width REAL NOT NULL DEFAULT 2.5,
       border_radius REAL NOT NULL DEFAULT 2,
       script_text TEXT NOT NULL DEFAULT '',
@@ -1058,6 +1123,7 @@ function initSchema(db) {
   for (const sql of [
     'ALTER TABLE panels ADD COLUMN clip_polygon TEXT',
     'ALTER TABLE panels ADD COLUMN edge_curves TEXT',
+    'ALTER TABLE panels ADD COLUMN corner_radii TEXT',
     "ALTER TABLE panels ADD COLUMN media_anchor TEXT NOT NULL DEFAULT 'free'",
     'ALTER TABLE bubbles ADD COLUMN position_locked INTEGER NOT NULL DEFAULT 0',
     "ALTER TABLE bubbles ADD COLUMN tail_style TEXT NOT NULL DEFAULT 'straight'",
@@ -1511,6 +1577,7 @@ function mapPanelRow(row) {
     h: row.h,
     clipPolygon: row.clip_polygon || null,
     edgeCurves: row.edge_curves || null,
+    cornerRadii: row.corner_radii || null,
     borderWidth: row.border_width,
     borderRadius: row.border_radius,
     scriptText: row.script_text,

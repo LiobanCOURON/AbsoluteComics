@@ -46,10 +46,146 @@ export function parseEdgeCurves(edgeCurvesJson, vertexCount = 4) {
   return out;
 }
 
+export function parseCornerRadii(cornerRadiiJson) {
+  let arr = [];
+  if (Array.isArray(cornerRadiiJson)) {
+    arr = cornerRadiiJson;
+  } else if (typeof cornerRadiiJson === 'string' && cornerRadiiJson.trim()) {
+    try {
+      const parsed = JSON.parse(cornerRadiiJson);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = [];
+    }
+  }
+  const out = [];
+  for (let i = 0; i < 4; i += 1) {
+    const val = Number(arr[i] ?? 0);
+    out.push(Number.isFinite(val) ? round1(clamp(val, -40, 40)) : 0);
+  }
+  return out;
+}
+
+export function formatCornerRadii(radii = []) {
+  return JSON.stringify(parseCornerRadii(radii));
+}
+
+export function hasCornerRadii(panel) {
+  return parseCornerRadii(panel?.cornerRadii).some((r) => Math.abs(r) > 0.2);
+}
+
 export function hasNonDefaultShape(panel) {
   if (panel?.clipPolygon) return true;
+  if (hasCornerRadii(panel)) return true;
   const curves = parseEdgeCurves(panel?.edgeCurves, 4);
   return curves.some((c) => Math.abs(c) > 0.2);
+}
+
+/**
+ * Builds a rounded-rectangle path in a 0..100 local coordinate system.
+ * Corner order: top-left, top-right, bottom-right, bottom-left.
+ *
+ * A negative radius marks a corner rounded "en avant": the caller grows the
+ * panel bounding rect by |radius| so the arc can bulge outside the original
+ * panel without changing the path maths. Rendering therefore always uses the
+ * absolute value for the arc radius.
+ */
+export function buildRoundedRectPathData(cornerRadii, width = 100, height = 100) {
+  const radii = parseCornerRadii(cornerRadii).map((r) => Math.abs(r));
+  const scaleX = width / 100;
+  const scaleY = height / 100;
+  const pt = (x, y) => `${(x * scaleX).toFixed(2)} ${(y * scaleY).toFixed(2)}`;
+  const parts = [];
+  const [tl, tr, br, bl] = radii.map((r) => (r < 0.15 ? 0 : r));
+
+  const addCorner = (r, entry, exit, t0, t3) => {
+    if (r < 0.15) return;
+    const k = 0.5522847498;
+    const c1 = [entry[0] + t0[0] * r * k, entry[1] + t0[1] * r * k];
+    const c2 = [exit[0] - t3[0] * r * k, exit[1] - t3[1] * r * k];
+    parts.push(
+      `C ${pt(c1[0], c1[1])} ${pt(c2[0], c2[1])} ${pt(exit[0], exit[1])}`
+    );
+  };
+
+  // Start on the top edge just after the top-left corner.
+  parts.push(`M ${pt(tl, 0)}`);
+  parts.push(`L ${pt(100 - tr, 0)}`);
+  addCorner(tr, [100 - tr, 0], [100, tr], [1, 0], [0, 1]);
+  parts.push(`L ${pt(100, 100 - br)}`);
+  addCorner(br, [100, 100 - br], [100 - br, 100], [0, 1], [-1, 0]);
+  parts.push(`L ${pt(bl, 100)}`);
+  addCorner(bl, [bl, 100], [0, 100 - bl], [-1, 0], [0, -1]);
+  parts.push(`L ${pt(0, tl)}`);
+  addCorner(tl, [0, tl], [tl, 0], [0, -1], [1, 0]);
+
+  parts.push('Z');
+  return parts.join(' ');
+}
+
+/**
+ * Removes the expansion implied by negative ("en avant") corner radii to
+ * recover the logical panel rectangle. Positive radii never expand the rect.
+ */
+export function resolveCornerShapeRect(rect, cornerRadii) {
+  const [tl, tr, br, bl] = parseCornerRadii(cornerRadii);
+  const leftExt = Math.max(0, -tl, -bl);
+  const topExt = Math.max(0, -tl, -tr);
+  const rightExt = Math.max(0, -tr, -br);
+  const bottomExt = Math.max(0, -br, -bl);
+  return {
+    x: round1(rect.x + leftExt),
+    y: round1(rect.y + topExt),
+    w: round1(Math.max(8, rect.w - leftExt - rightExt)),
+    h: round1(Math.max(8, rect.h - topExt - bottomExt)),
+  };
+}
+
+/**
+ * Grows a logical panel rectangle so negative ("en avant") rounded corners have
+ * room to bulge outside the original edges.
+ */
+export function applyCornerShapeRect(baseRect, cornerRadii) {
+  const [tl, tr, br, bl] = parseCornerRadii(cornerRadii);
+  const leftExt = Math.max(0, -tl, -bl);
+  const topExt = Math.max(0, -tl, -tr);
+  const rightExt = Math.max(0, -tr, -br);
+  const bottomExt = Math.max(0, -br, -bl);
+  const x = round1(clamp(baseRect.x - leftExt, 0, 100));
+  const y = round1(clamp(baseRect.y - topExt, 0, 100));
+  const right = round1(clamp(baseRect.x + baseRect.w + rightExt, x + 8, 100));
+  const bottom = round1(clamp(baseRect.y + baseRect.h + bottomExt, y + 8, 100));
+  return { x, y, w: round1(right - x), h: round1(bottom - y) };
+}
+
+/**
+ * Unified shape path builder used by the board and the export compositor.
+ * Priority: oblique polygon + edge curves > rounded rectangle > curved rectangle.
+ */
+export function buildPanelShapeSvgPathData(panel, width = 100, height = 100) {
+  if (panel?.clipPolygon) {
+    return buildPanelSvgPathData(
+      parsePolygonVertices(panel.clipPolygon),
+      parseEdgeCurves(panel.edgeCurves, parsePolygonVertices(panel.clipPolygon).length),
+      width,
+      height
+    );
+  }
+  if (hasCornerRadii(panel)) {
+    return buildRoundedRectPathData(panel.cornerRadii, width, height);
+  }
+  const curves = parseEdgeCurves(panel?.edgeCurves, 4);
+  return buildPanelSvgPathData(
+    [
+      [0, 0],
+      [100, 0],
+      [100, 100],
+      [0, 100],
+    ],
+    curves,
+    width,
+    height
+  );
 }
 
 /**
@@ -395,6 +531,219 @@ function findLongestInteriorEdgeIndex(vertices) {
     }
   }
   return bestIdx;
+}
+
+export function findObliqueEdgeIndex(vertices) {
+  return findLongestInteriorEdgeIndex(vertices);
+}
+
+/** Raw edge angle in degrees, normalized to 0..180 (screen coordinates, y-down). */
+export function getEdgeAngleDeg(vertices, edgeIndex) {
+  if (!Array.isArray(vertices) || vertices.length < 2) return 0;
+  const a = vertices[edgeIndex];
+  const b = vertices[(edgeIndex + 1) % vertices.length];
+  if (!a || !b) return 0;
+  const deg = (Math.atan2(b[1] - a[1], b[0] - a[0]) * 180) / Math.PI;
+  return ((deg % 180) + 180) % 180;
+}
+
+/** Inclination relative to horizontal, always between 0 and 90 degrees. */
+export function getInclinationDeg(vertices, edgeIndex) {
+  const angle = getEdgeAngleDeg(vertices, edgeIndex);
+  return angle > 90 ? 180 - angle : angle;
+}
+
+export function snapAngleTo45(angle, threshold = 4) {
+  const normalized = ((Number(angle) % 180) + 180) % 180;
+  const snapped = Math.round(normalized / 45) * 45;
+  return Math.abs(normalized - snapped) <= threshold ? snapped : normalized;
+}
+
+/**
+ * Snaps one vertex so its longest adjacent edge lands on a 45° step when close
+ * enough. Used while dragging oblique vertices on the board.
+ */
+export function snapVertexAngleTo45(vertices, vertexIndex, threshold = 4) {
+  if (!Array.isArray(vertices) || vertices.length < 3) return vertices;
+  const n = vertices.length;
+  if (vertexIndex < 0 || vertexIndex >= n) return vertices;
+
+  const candidates = [];
+  const consider = (otherIndex) => {
+    const other = vertices[otherIndex];
+    const moved = vertices[vertexIndex];
+    const len = Math.hypot(moved[0] - other[0], moved[1] - other[1]);
+    if (len < 4) return;
+    const angle = getEdgeAngleDeg([other, moved], 0);
+    let snapped = Math.round(angle / 45) * 45;
+    if (snapped >= 180) snapped = 180;
+    if (Math.abs(angle - snapped) < 0.05 || Math.abs(angle - snapped) > threshold) return;
+    const theta = (snapped * Math.PI) / 180;
+    const x = other[0] + Math.cos(theta) * len;
+    const y = other[1] + Math.sin(theta) * len;
+    if (x < -0.5 || x > 100.5 || y < -0.5 || y > 100.5) return;
+    candidates.push({ len, x: clamp(x, 0, 100), y: clamp(y, 0, 100) });
+  };
+
+  consider((vertexIndex - 1 + n) % n);
+  consider((vertexIndex + 1) % n);
+  if (candidates.length === 0) return vertices;
+
+  candidates.sort((a, b) => b.len - a.len);
+  const best = candidates[0];
+  const out = vertices.map((v) => [...v]);
+  out[vertexIndex] = [round1(best.x), round1(best.y)];
+  return out;
+}
+
+/**
+ * Moves the cut edge of an oblique panel to a chosen inclination while keeping
+ * its midpoint inside the panel bounding box. Endpoints are reprojected onto
+ * the panel border so the polygon stays valid.
+ */
+export function setEdgeInclinationDeg(vertices, edgeIndex, inclinationDeg) {
+  if (!Array.isArray(vertices) || vertices.length < 3) return vertices;
+  const p0 = vertices[edgeIndex];
+  const p1 = vertices[(edgeIndex + 1) % vertices.length];
+  if (!p0 || !p1) return vertices;
+
+  const originalAngle = getEdgeAngleDeg(vertices, edgeIndex);
+  const inclination = clamp(Number(inclinationDeg) || 0, 0, 90);
+  const targetAngle = originalAngle > 90 ? 180 - inclination : inclination;
+  const theta = (targetAngle * Math.PI) / 180;
+  const dir = [Math.cos(theta), Math.sin(theta)];
+  const mx = (p0[0] + p1[0]) / 2;
+  const my = (p0[1] + p1[1]) / 2;
+
+  const candidates = [];
+  const addCandidate = (t) => {
+    if (!Number.isFinite(t)) return;
+    const x = mx + dir[0] * t;
+    const y = my + dir[1] * t;
+    if (x < -0.01 || x > 100.01 || y < -0.01 || y > 100.01) return;
+    candidates.push({ t, x: clamp(x, 0, 100), y: clamp(y, 0, 100) });
+  };
+
+  if (Math.abs(dir[0]) > 1e-6) {
+    addCandidate((0 - mx) / dir[0]);
+    addCandidate((100 - mx) / dir[0]);
+  }
+  if (Math.abs(dir[1]) > 1e-6) {
+    addCandidate((0 - my) / dir[1]);
+    addCandidate((100 - my) / dir[1]);
+  }
+  if (candidates.length < 2) return vertices;
+
+  candidates.sort((a, b) => a.t - b.t);
+  const first = candidates[0];
+  const last = candidates[candidates.length - 1];
+  const t0 = (p0[0] - mx) * dir[0] + (p0[1] - my) * dir[1];
+  const t1 = (p1[0] - mx) * dir[0] + (p1[1] - my) * dir[1];
+  const endA = t0 <= t1 ? first : last;
+  const endB = t0 <= t1 ? last : first;
+
+  vertices[edgeIndex] = [round1(endA.x), round1(endA.y)];
+  vertices[(edgeIndex + 1) % vertices.length] = [round1(endB.x), round1(endB.y)];
+  return vertices;
+}
+
+/**
+ * Adapts a rectangular sibling panel when curves or corner rounding change.
+ * Curves on a shared edge are mirrored (opposite local normals) so the gutter
+ * keeps a continuous shape. Shared corners are mirrored too: one panel gains
+ * what the other loses, which keeps the gutter thickness even.
+ */
+export function computeRectShapeSiblingAdaptation(
+  panels,
+  editedPanelId,
+  newCurves,
+  newCornerRadii,
+  { fixedGap = true, maxGap = 6.5 } = {}
+) {
+  if (!fixedGap) return [];
+  const edited = panels.find((p) => p.id === editedPanelId);
+  if (!edited) return [];
+
+  const updates = new Map();
+  const curves = parseEdgeCurves(newCurves, 4);
+  const radii = parseCornerRadii(newCornerRadii);
+  const overlap = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1) > 1.5;
+  const right = edited.x + edited.w;
+  const bottom = edited.y + edited.h;
+
+  const getCurrent = (b) => {
+    if (!updates.has(b.id)) {
+      updates.set(b.id, {
+        id: b.id,
+        edgeCurves: parseEdgeCurves(b.edgeCurves, 4),
+        cornerRadii: parseCornerRadii(b.cornerRadii),
+        changed: false,
+      });
+    }
+    return updates.get(b.id);
+  };
+
+  const setCurve = (entry, idx, value) => {
+    if (Math.abs(entry.edgeCurves[idx] - value) > 0.05) {
+      entry.edgeCurves[idx] = round1(value);
+      entry.changed = true;
+    }
+  };
+  const setCorner = (entry, idx, value) => {
+    if (Math.abs(entry.cornerRadii[idx] - value) > 0.05) {
+      entry.cornerRadii[idx] = round1(value);
+      entry.changed = true;
+    }
+  };
+
+  for (const b of panels) {
+    if (b.id === editedPanelId || b.clipPolygon) continue;
+    const bRight = b.x + b.w;
+    const bBottom = b.y + b.h;
+    const gapRight = b.x - right;
+    const gapLeft = edited.x - bRight;
+    const gapBelow = b.y - bottom;
+    const gapAbove = edited.y - bBottom;
+
+    // Neighbour on the right: A TR/BR -> B TL/BL
+    if (gapRight >= -0.5 && gapRight <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
+      const entry = getCurrent(b);
+      setCurve(entry, 3, -curves[1]);
+      setCorner(entry, 0, Math.max(0, -radii[1]));
+      setCorner(entry, 3, Math.max(0, -radii[2]));
+    }
+    // Neighbour on the left: A TL/BL -> B TR/BR
+    if (gapLeft >= -0.5 && gapLeft <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
+      const entry = getCurrent(b);
+      setCurve(entry, 1, -curves[3]);
+      setCorner(entry, 1, Math.max(0, -radii[0]));
+      setCorner(entry, 2, Math.max(0, -radii[3]));
+    }
+    // Neighbour below: A BL/BR -> B TL/TR
+    if (gapBelow >= -0.5 && gapBelow <= maxGap && overlap(edited.x, right, b.x, bRight)) {
+      const entry = getCurrent(b);
+      setCurve(entry, 0, -curves[2]);
+      setCorner(entry, 0, Math.max(0, -radii[3]));
+      setCorner(entry, 1, Math.max(0, -radii[2]));
+    }
+    // Neighbour above: A TL/TR -> B BL/BR
+    if (gapAbove >= -0.5 && gapAbove <= maxGap && overlap(edited.x, right, b.x, bRight)) {
+      const entry = getCurrent(b);
+      setCurve(entry, 2, -curves[0]);
+      setCorner(entry, 3, Math.max(0, -radii[0]));
+      setCorner(entry, 2, Math.max(0, -radii[1]));
+    }
+  }
+
+  return Array.from(updates.values())
+    .filter((entry) => entry.changed)
+    .map((entry) => ({
+      id: entry.id,
+      patch: {
+        edgeCurves: JSON.stringify(entry.edgeCurves),
+        cornerRadii: formatCornerRadii(entry.cornerRadii),
+      },
+    }));
 }
 
 function clamp(v, min, max) {

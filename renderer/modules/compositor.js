@@ -1,7 +1,9 @@
 import { resolveMediaUrl } from './api.js';
 import {
   computeEdgeGeometry,
+  hasCornerRadii,
   hasNonDefaultShape,
+  parseCornerRadii,
   parseEdgeCurves,
   parsePolygonVertices,
 } from '/shared/panel-geometry.mjs';
@@ -182,7 +184,69 @@ function drawBubbleShape(ctx, bubble, bx, by, bw, bh, tx, ty, scale) {
   ctx.restore();
 }
 
+function traceRoundedRectLocal(ctx, cornerRadii) {
+  const [tl, tr, br, bl] = parseCornerRadii(cornerRadii).map((r) =>
+    Math.abs(r) < 0.15 ? 0 : Math.abs(r)
+  );
+  const addCorner = (r, entry, exit, t0, t3) => {
+    if (r < 0.15) return;
+    const k = 0.5522847498;
+    ctx.bezierCurveTo(
+      entry[0] + t0[0] * r * k,
+      entry[1] + t0[1] * r * k,
+      exit[0] - t3[0] * r * k,
+      exit[1] - t3[1] * r * k,
+      exit[0],
+      exit[1]
+    );
+  };
+  const trR = tr;
+  const brR = br;
+  const blR = bl;
+  const tlR = tl;
+
+  ctx.moveTo(tlR, 0);
+  ctx.lineTo(100 - trR, 0);
+  addCorner(tr, [100 - trR, 0], [100, trR], [1, 0], [0, 1]);
+  ctx.lineTo(100, 100 - brR);
+  addCorner(br, [100, 100 - brR], [100 - brR, 100], [0, 1], [-1, 0]);
+  ctx.lineTo(blR, 100);
+  addCorner(bl, [blR, 100], [0, 100 - blR], [-1, 0], [0, -1]);
+  ctx.lineTo(0, tlR);
+  addCorner(tl, [0, tlR], [tlR, 0], [0, -1], [1, 0]);
+  ctx.closePath();
+}
+
 function tracePanelShape(ctx, px, py, pw, ph, panel, scale) {
+  if (panel.clipPolygon) {
+    const verts = parsePolygonVertices(panel.clipPolygon);
+    const curves = parseEdgeCurves(panel.edgeCurves, verts.length);
+    const sx = pw / 100;
+    const sy = ph / 100;
+    ctx.beginPath();
+    for (let i = 0; i < verts.length; i += 1) {
+      const p0 = verts[i];
+      const p1 = verts[(i + 1) % verts.length];
+      const g = computeEdgeGeometry(p0, p1, curves[i], sx, sy);
+      if (i === 0) ctx.moveTo(px + g.x0, py + g.y0);
+      if (Math.abs(curves[i]) > 0.15) {
+        ctx.quadraticCurveTo(px + g.cx, py + g.cy, px + g.x1, py + g.y1);
+      } else {
+        ctx.lineTo(px + g.x1, py + g.y1);
+      }
+    }
+    ctx.closePath();
+    return;
+  }
+  if (hasCornerRadii(panel)) {
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.scale(pw / 100, ph / 100);
+    ctx.beginPath();
+    traceRoundedRectLocal(ctx, panel.cornerRadii);
+    ctx.restore();
+    return;
+  }
   if (hasNonDefaultShape(panel)) {
     const verts = parsePolygonVertices(panel.clipPolygon);
     const curves = parseEdgeCurves(panel.edgeCurves, verts.length);
@@ -238,7 +302,7 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
     ctx.clip();
 
     ctx.fillStyle = '#faf9f6';
-    ctx.fillRect(px, py, pw, ph);
+    ctx.fillRect(px - 600, py - 600, pw + 1200, ph + 1200);
 
     if (img) {
       if (project.grayscale) {

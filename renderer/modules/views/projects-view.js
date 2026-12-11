@@ -1,28 +1,37 @@
-import { FORMAT_PRESETS, getFormatPreset } from '/shared/formats.mjs';
+import { getFormatPreset } from '/shared/formats.mjs';
 import { apiRequest, resolveMediaUrl } from '../api.js';
 import { escapeHtml, openModal, showToast } from '../ui-helpers.js';
 import { openAiSettingsModal } from '../modals/ai-settings-modal.js';
 
 export function openNewProjectModal(onCreated) {
-  const formatOptions = Object.values(FORMAT_PRESETS)
-    .map(
-      (f) =>
-        `<option value="${escapeHtml(f.id)}">${escapeHtml(f.label)} — ${escapeHtml(f.description)}</option>`
-    )
-    .join('');
-
   openModal({
-    title: 'Créer un nouveau projet',
+    title: 'Nouveau projet',
     bodyHtml: `
       <form id="new-project-form" style="display:flex;flex-direction:column;gap:14px;">
+        <fieldset class="format-choice">
+          <legend>Choisir le format</legend>
+          <div class="format-choice-grid">
+            <label class="format-choice-card">
+              <input type="radio" name="new-project-format" value="bd" checked />
+              <span class="format-choice-name">BD</span>
+              <span class="format-choice-desc">Franco-belge · lecture de gauche à droite</span>
+            </label>
+            <label class="format-choice-card">
+              <input type="radio" name="new-project-format" value="manga" />
+              <span class="format-choice-name">Manga</span>
+              <span class="format-choice-desc">Lecture de droite à gauche · noir &amp; blanc</span>
+            </label>
+            <label class="format-choice-card">
+              <input type="radio" name="new-project-format" value="webtoon" />
+              <span class="format-choice-name">Webtoon</span>
+              <span class="format-choice-desc">Bandeau vertical défilant</span>
+            </label>
+          </div>
+        </fieldset>
+
         <div class="field">
           <label for="new-project-title">Titre de l'œuvre</label>
           <input id="new-project-title" class="input" type="text" required placeholder="Ex. Les Chroniques de Brume" />
-        </div>
-
-        <div class="field">
-          <label for="new-project-format">Format et gabarit éditorial</label>
-          <select id="new-project-format" class="select">${formatOptions}</select>
         </div>
 
         <div class="field">
@@ -44,20 +53,24 @@ export function openNewProjectModal(onCreated) {
 
         <div class="modal-footer">
           <button type="button" class="btn" data-modal-cancel>Annuler</button>
-          <button type="submit" class="btn btn-primary">Créer le projet</button>
+          <button type="submit" class="btn btn-primary">Créer</button>
         </div>
       </form>
     `,
     onMount(dialog, close) {
       dialog.querySelector('[data-modal-cancel]')?.addEventListener('click', close);
-      const formatSelect = dialog.querySelector('#new-project-format');
+      const formatInputs = dialog.querySelectorAll('input[name="new-project-format"]');
       const tplSelect = dialog.querySelector('#new-project-template');
+      const selectedFormat = () =>
+        dialog.querySelector('input[name="new-project-format"]:checked')?.value || 'bd';
 
-      formatSelect.addEventListener('change', () => {
-        if (formatSelect.value === 'webtoon') tplSelect.value = 'webtoon_scroll';
-        else if (formatSelect.value === 'manga') tplSelect.value = 'manga_dynamic';
+      const syncTemplate = () => {
+        const format = selectedFormat();
+        if (format === 'webtoon') tplSelect.value = 'webtoon_scroll';
+        else if (format === 'manga') tplSelect.value = 'manga_dynamic';
         else tplSelect.value = 'grid_2x2';
-      });
+      };
+      formatInputs.forEach((input) => input.addEventListener('change', syncTemplate));
 
       dialog.querySelector('#new-project-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -66,7 +79,7 @@ export function openNewProjectModal(onCreated) {
         try {
           const workspace = await apiRequest('POST', '/api/projects', {
             title,
-            format: formatSelect.value,
+            format: selectedFormat(),
             templateId: tplSelect.value,
             synopsis: dialog.querySelector('#new-project-synopsis').value,
           });
@@ -142,15 +155,27 @@ export function renderProjectsView(container, state, actions) {
         </div>`;
 
   container.innerHTML = `
-    <div class="projects-page">
-      <section class="projects-hero">
+    <div class="projects-screen">
+      <header class="home-topbar">
+        <button type="button" class="brand-lockup" data-go-home aria-label="Retour au menu principal">
+          <svg class="brand-icon" viewBox="0 0 28 28" width="26" height="26" fill="none" aria-hidden="true">
+            <rect x="4" y="3" width="16" height="22" rx="2" fill="#fcf9f2" stroke="#272420" stroke-width="1.8" />
+            <path d="M8 9h8M8 13h6" stroke="#78716c" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M23 7l-9 9-1.5 4.5 4.5-1.5 9-9-3-3z" fill="#fcf9f2" stroke="#272420" stroke-width="1.6" stroke-linejoin="round" />
+          </svg>
+          <span class="brand-wordmark">AbsoluteComics</span>
+        </button>
+        <div class="home-topbar-actions">
+          <button type="button" class="btn btn-sm" id="btn-open-ai-settings">Paramètres IA</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-hero-new-project">Nouveau</button>
+        </div>
+      </header>
+
+      <div class="projects-page">
+        <section class="projects-hero">
         <div>
           <h1>Atelier de création séquentielle</h1>
-          <p>Rédigez vos scénarios, composez vos planches en BD, comics, manga ou webtoon, générez vos cases avec vos serveurs IA locaux et exportez en haute résolution.</p>
-        </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button type="button" class="btn" id="btn-open-ai-settings">Paramètres IA</button>
-          <button type="button" class="btn btn-ink" id="btn-hero-new-project">Nouveau projet</button>
+          <p>Composez vos planches en BD, manga ou webtoon, générez vos cases avec vos serveurs IA locaux et exportez en haute résolution.</p>
         </div>
       </section>
 
@@ -170,9 +195,11 @@ export function renderProjectsView(container, state, actions) {
       </div>
 
       ${cardsHtml}
+      </div>
     </div>
   `;
 
+  container.querySelector('[data-go-home]')?.addEventListener('click', () => actions.goHome());
   container.querySelector('#btn-open-ai-settings')?.addEventListener('click', openAiSettingsModal);
   container.querySelector('#btn-hero-new-project')?.addEventListener('click', () =>
     openNewProjectModal(actions.onProjectCreated)

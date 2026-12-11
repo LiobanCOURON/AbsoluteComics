@@ -19,11 +19,19 @@ import {
 } from './comfy-math.mjs';
 import { buildPdfFromJpegPages } from './pdf-builder.mjs';
 import {
+  applyCornerShapeRect,
   buildPanelSvgPathData,
+  buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
   computeObliqueSiblingAdaptation,
+  computeRectShapeSiblingAdaptation,
   findPanelAtPoint,
+  getInclinationDeg,
   parsePolygonVertices,
+  resolveCornerShapeRect,
+  setEdgeInclinationDeg,
+  snapAngleTo45,
+  snapVertexAngleTo45,
 } from './panel-geometry.mjs';
 
 test('format presets include BD, Comics, Manga RTL, and Webtoon', () => {
@@ -196,4 +204,70 @@ test('buildPanelSvgPathData and findPanelAtPoint handle curved and triangular pa
   ];
   assert.equal(findPanelAtPoint(10, 8, panels)?.id, 'd1');
   assert.equal(findPanelAtPoint(48, 30, panels)?.id, 'd2');
+});
+
+test('buildRoundedRectPathData renders inward arcs for positive and negative radii', () => {
+  const rounded = buildRoundedRectPathData([10, 10, 10, 10]);
+  assert.ok(rounded.includes('C '));
+  assert.ok(!rounded.includes('NaN'));
+
+  const forward = buildRoundedRectPathData([-10, -10, -10, -10]);
+  assert.equal(forward, rounded, 'negative radii only mark forward expansion, path uses |r|');
+
+  const square = buildRoundedRectPathData([0, 0, 0, 0]);
+  assert.ok(square.includes('L 0.00 0.00'));
+  assert.ok(!square.includes('C '));
+});
+
+test('corner shape rects expand for forward rounding and round-trip back to the base rect', () => {
+  const base = { x: 10, y: 20, w: 60, h: 40 };
+  const forward = applyCornerShapeRect(base, [-6, 0, 0, 0]);
+  assert.deepEqual(forward, { x: 4, y: 14, w: 66, h: 46 });
+  assert.deepEqual(resolveCornerShapeRect(forward, [-6, 0, 0, 0]), base);
+
+  const backward = applyCornerShapeRect(base, [6, 0, 0, 0]);
+  assert.deepEqual(backward, base);
+});
+
+test('computeRectShapeSiblingAdaptation mirrors forward corners as inward cuts', () => {
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 48, h: 40, cornerRadii: '[0,-8,0,0]' },
+    { id: 'b', x: 50.4, y: 0, w: 49.6, h: 40 },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(panels, 'a', [0, 0, 0, 0], [0, -8, 0, 0], {
+    fixedGap: true,
+  });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].id, 'b');
+  assert.equal(updates[0].patch.cornerRadii, '[8,0,0,0]');
+});
+
+test('inclination helpers snap to 45 degrees and keep the cut inside the panel', () => {
+  assert.equal(snapAngleTo45(43), 45);
+  assert.equal(snapAngleTo45(40), 40);
+  assert.equal(snapAngleTo45(87), 90);
+
+  const verts = [
+    [0, 0],
+    [100, 0],
+    [0, 92],
+  ];
+  const edgeIdx = 1;
+  assert.ok(Math.abs(getInclinationDeg(verts, edgeIdx) - 45) < 12);
+  const next = setEdgeInclinationDeg(verts.map((v) => [...v]), edgeIdx, 45);
+  assert.ok(Math.abs(getInclinationDeg(next, edgeIdx) - 45) < 0.2);
+  for (const [x, y] of next) {
+    assert.ok(x >= 0 && x <= 100 && y >= 0 && y <= 100);
+  }
+
+  const dragged = snapVertexAngleTo45(
+    [
+      [0, 0],
+      [41, 39],
+      [0, 100],
+    ],
+    1,
+    8
+  );
+  assert.deepEqual(dragged[1], [40, 40]);
 });

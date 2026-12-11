@@ -1,15 +1,28 @@
 import { getFormatPreset, getLayoutTemplates } from '/shared/formats.mjs';
 import { computePanelComfyDimensions } from '/shared/comfy-math.mjs';
 import {
+  applyCornerShapeRect,
+  buildPanelShapeSvgPathData,
   buildPanelSvgPathData,
+  buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
   computeEdgeGeometry,
   computeObliqueSiblingAdaptation,
+  computeRectShapeSiblingAdaptation,
+  findObliqueEdgeIndex,
   findPanelAtPoint,
+  formatCornerRadii,
   formatPolygonVertices,
+  getInclinationDeg,
+  hasCornerRadii,
   hasNonDefaultShape,
+  parseCornerRadii,
   parseEdgeCurves,
   parsePolygonVertices,
+  resolveCornerShapeRect,
+  setEdgeInclinationDeg,
+  snapAngleTo45,
+  snapVertexAngleTo45,
 } from '/shared/panel-geometry.mjs';
 import { apiRequest, readFileAsBase64, resolveMediaUrl } from '../api.js';
 import { escapeHtml, showToast } from '../ui-helpers.js';
@@ -332,9 +345,7 @@ export function renderBoardView(container, state, actions) {
 
   const clipDefsHtml = pagePanels
     .map((p) => {
-      const verts = parsePolygonVertices(p.clipPolygon);
-      const curves = parseEdgeCurves(p.edgeCurves, verts.length);
-      const path01 = buildPanelSvgPathData(verts, curves, 1, 1);
+      const path01 = buildPanelShapeSvgPathData(p, 1, 1);
       return `<clipPath id="clip-${escapeHtml(p.id)}" clipPathUnits="objectBoundingBox"><path id="clip-path-${escapeHtml(p.id)}" d="${path01}" /></clipPath>`;
     })
     .join('');
@@ -346,7 +357,8 @@ export function renderBoardView(container, state, actions) {
       const nonDefault = hasNonDefaultShape(p);
       const verts = parsePolygonVertices(p.clipPolygon);
       const curves = parseEdgeCurves(p.edgeCurves, verts.length);
-      const path100 = buildPanelSvgPathData(verts, curves, 100, 100);
+      const cornerRadii = parseCornerRadii(p.cornerRadii);
+      const path100 = buildPanelShapeSvgPathData(p, 100, 100);
       const borderPx = Math.max(1.8, (p.borderWidth || 2.5) * zoom * 1.45);
       const isBottomRightTriangle =
         p.clipPolygon && !String(p.clipPolygon).trim().startsWith('0 0');
@@ -364,7 +376,7 @@ export function renderBoardView(container, state, actions) {
       const objPos = `${50 + (p.imageOffsetX || 0) / 2}% ${50 + (p.imageOffsetY || 0) / 2}%`;
       const imgStyle = `object-fit:${p.imageFit || 'cover'};object-position:${objPos};transform:scale(${p.imageZoom || 1});`;
       const surfaceStyle = nonDefault
-        ? `clip-path:url(#clip-${escapeHtml(p.id)});`
+        ? `clip-path:url(#clip-${escapeHtml(p.id)});overflow:visible;`
         : `border:${borderPx}px solid #18181b;border-radius:${p.borderRadius || 2}px;`;
 
       const tagPositionStyle = isBottomRightTriangle
@@ -379,35 +391,43 @@ export function renderBoardView(container, state, actions) {
         ? 'align-items:flex-end;justify-content:flex-end;text-align:right;padding:10px 10px 26px 34%;'
         : '';
 
+      const showShapeHandles = boardMode === 'resize' && isSelected;
       const vertexHandlesHtml =
-        boardMode === 'resize'
+        showShapeHandles && p.clipPolygon
           ? verts
               .map(([vx, vy], idx) => {
-                const isOuterCorner =
-                  !p.clipPolygon && (vx === 0 || vx === 100) && (vy === 0 || vy === 100);
-                const leftExpr = isOuterCorner ? `calc(${vx}% + ${vx < 50 ? 8 : -8}px)` : `${vx}%`;
-                const topExpr = isOuterCorner ? `calc(${vy}% + ${vy < 50 ? 8 : -8}px)` : `${vy}%`;
-                return `<div class="handle-vertex" data-vertex-panel="${escapeHtml(p.id)}" data-vertex-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Déplacer le sommet (bords obliques)" aria-label="Sommet oblique ${idx + 1}"></div>`;
+                const leftExpr = `${vx}%`;
+                const topExpr = `${vy}%`;
+                return `<div class="handle-vertex" data-vertex-panel="${escapeHtml(p.id)}" data-vertex-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Déplacer le sommet (bords obliques, snap 45°)" aria-label="Sommet oblique ${idx + 1}"></div>`;
               })
               .join('')
           : '';
 
-      const curveHandlesHtml =
-        boardMode === 'resize'
-          ? verts
-              .map((_, idx) => {
-                const p0 = verts[idx];
-                const p1 = verts[(idx + 1) % verts.length];
-                const g = computeEdgeGeometry(p0, p1, curves[idx], 1, 1);
-                const isNearFlat = Math.abs(curves[idx]) < 0.2 && !p.clipPolygon;
-                const leftExpr = isNearFlat
-                  ? `calc(${g.hx}% + ${(-g.nx * 9).toFixed(1)}px)`
-                  : `${g.hx}%`;
-                const topExpr = isNearFlat
-                  ? `calc(${g.hy}% + ${(-g.ny * 9).toFixed(1)}px)`
-                  : `${g.hy}%`;
-                return `<div class="handle-curve" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour incurver ce bord" aria-label="Courbure bord ${idx + 1}"></div>`;
-              })
+      const curveHandlesHtml = showShapeHandles
+        ? verts
+            .map((_, idx) => {
+              const p0 = verts[idx];
+              const p1 = verts[(idx + 1) % verts.length];
+              const g = computeEdgeGeometry(p0, p1, curves[idx], 1, 1);
+              const isNearFlat = Math.abs(curves[idx]) < 0.2 && !p.clipPolygon;
+              const leftExpr = isNearFlat
+                ? `calc(${g.hx}% + ${(-g.nx * 9).toFixed(1)}px)`
+                : `${g.hx}%`;
+              const topExpr = isNearFlat
+                ? `calc(${g.hy}% + ${(-g.ny * 9).toFixed(1)}px)`
+                : `${g.hy}%`;
+              return `<div class="handle-curve ${Math.abs(curves[idx]) > 0.2 ? 'is-curved' : ''}" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour incurver ce bord · clic pour arrondir / affûter" aria-label="Courbure bord ${idx + 1}"></div>`;
+            })
+            .join('')
+        : '';
+
+      const cornerHandlesHtml =
+        showShapeHandles && !p.clipPolygon
+          ? [0, 1, 2, 3]
+              .map(
+                (idx) =>
+                  `<div class="handle-corner handle-corner-${['tl', 'tr', 'br', 'bl'][idx]} ${Math.abs(cornerRadii[idx]) > 0.2 ? 'is-rounded' : ''} ${cornerRadii[idx] < -0.2 ? 'is-forward' : ''}" data-corner-panel="${escapeHtml(p.id)}" data-corner-idx="${idx}" title="Glisser : arrondir vers l'intérieur ou l'extérieur · clic : arrondi / angle droit" aria-label="Arrondi coin ${idx + 1}"></div>`
+              )
               .join('')
           : '';
 
@@ -422,6 +442,13 @@ export function renderBoardView(container, state, actions) {
           data-panel-id="${escapeHtml(p.id)}"
           style="left:${p.x}%;top:${p.y}%;width:${p.w}%;height:${p.h}%;${nonDefault ? 'pointer-events:none;' : ''}${isSelected ? 'z-index:6;' : ''}"
         >
+          ${
+            nonDefault
+              ? `<svg class="board-panel-fill-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                   <path data-fill-path="${escapeHtml(p.id)}" d="${path100}" fill="#faf8f2" />
+                 </svg>`
+              : ''
+          }
           <div
             class="board-panel-surface"
             data-panel-surface="${escapeHtml(p.id)}"
@@ -443,10 +470,10 @@ export function renderBoardView(container, state, actions) {
                    </div>`
             }
             ${anchorLabel}
-            <svg class="board-panel-outline-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" ${nonDefault ? '' : 'hidden'}>
-              <path data-outline-path="${escapeHtml(p.id)}" d="${path100}" fill="none" stroke="#18181b" stroke-width="${borderPx}" vector-effect="non-scaling-stroke" stroke-linejoin="round" />
-            </svg>
           </div>
+          <svg class="board-panel-outline-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" ${nonDefault ? '' : 'hidden'}>
+            <path data-outline-path="${escapeHtml(p.id)}" d="${path100}" fill="none" stroke="#18181b" stroke-width="${borderPx}" vector-effect="non-scaling-stroke" stroke-linejoin="round" />
+          </svg>
           ${
             isSelected
               ? `
@@ -471,6 +498,7 @@ export function renderBoardView(container, state, actions) {
                         <div class="handle-sq handle-w" data-resize-panel="${escapeHtml(p.id)}" data-resize-dir="w" aria-label="Redimensionner gauche"></div>
                         ${vertexHandlesHtml}
                         ${curveHandlesHtml}
+                        ${cornerHandlesHtml}
                       `
                       : ''
                   }
@@ -531,20 +559,33 @@ export function renderBoardView(container, state, actions) {
 
   container.innerHTML = `
     <div class="board-page-bar">
+      <button type="button" class="brand-lockup board-brand" data-go-home title="Retour au menu principal" aria-label="Retour au menu principal">
+        <svg class="brand-icon" viewBox="0 0 28 28" width="24" height="24" fill="none" aria-hidden="true">
+          <rect x="4" y="3" width="16" height="22" rx="2" fill="#fcf9f2" stroke="#272420" stroke-width="1.8" />
+          <path d="M8 9h8M8 13h6" stroke="#78716c" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M23 7l-9 9-1.5 4.5 4.5-1.5 9-9-3-3z" fill="#fcf9f2" stroke="#272420" stroke-width="1.6" stroke-linejoin="round" />
+        </svg>
+        <span class="brand-wordmark">AbsoluteComics</span>
+      </button>
+
       <div class="page-tabs-row" role="tablist" aria-label="Planches du projet">
+        <span class="board-row-label">Planches</span>
         ${pageTabsHtml}
         <button type="button" class="page-tab-add" id="btn-board-add-page" title="Ajouter une planche" aria-label="Ajouter une planche">+</button>
       </div>
+
+      <label class="toolbar-checkbox" title="Les cases adjacentes s'adaptent automatiquement au redimensionnement">
+        <input type="checkbox" id="chk-fixed-gap" ${fixedGap ? 'checked' : ''} />
+        Ecart inter-case fixé
+      </label>
 
       <div class="board-tools-row">
         <div class="segmented" role="group" aria-label="Mode d'édition de la planche">
           <button type="button" class="${boardMode === 'resize' ? 'is-active' : ''}" data-board-mode="resize" title="Redimensionner les cases, bords obliques et courbures">Redimensionner</button>
           <button type="button" class="${boardMode === 'move' ? 'is-active' : ''}" data-board-mode="move" title="Déplacer les médias à l'intérieur des cases">Déplacer</button>
         </div>
-        <label class="toolbar-checkbox" title="Les cases adjacentes s'adaptent automatiquement au redimensionnement">
-          <input type="checkbox" id="chk-fixed-gap" ${fixedGap ? 'checked' : ''} />
-          Ecart inter-case fixé
-        </label>
+        <button type="button" class="btn btn-tool btn-sm ${ws.project.grayscale ? 'is-active' : ''}" data-toggle-ink aria-pressed="${ws.project.grayscale ? 'true' : 'false'}" title="Basculer le rendu encre noir et blanc">Encre</button>
+        <button type="button" class="btn btn-tool btn-sm ${ws.project.screentone ? 'is-active' : ''}" data-toggle-tone aria-pressed="${ws.project.screentone ? 'true' : 'false'}" title="Basculer les trames halftone">Trame</button>
         <select id="board-template-select" class="select" style="width:auto;" aria-label="Gabarit de grille">
           ${templates
             .map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.label)}</option>`)
@@ -781,6 +822,10 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
 function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels) {
   if (selectedPanel) {
     const comfyDims = computePanelComfyDimensions(selectedPanel, activePage, 1024);
+    const panelVerts = parsePolygonVertices(selectedPanel.clipPolygon);
+    const obliqueIdx = selectedPanel.clipPolygon ? findObliqueEdgeIndex(panelVerts) : -1;
+    const inclinationDeg =
+      obliqueIdx >= 0 ? Math.round(getInclinationDeg(panelVerts, obliqueIdx)) : 0;
     const assetOptions = ws.mediaAssets
       .map(
         (m) =>
@@ -806,6 +851,17 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
         ${
           hasNonDefaultShape(selectedPanel)
             ? `<button type="button" class="btn btn-sm" id="btn-reset-polygon">Rétablir rectangle droit</button>`
+            : ''
+        }
+        ${
+          obliqueIdx >= 0
+            ? `
+              <div class="field" style="margin-top:10px;">
+                <label for="pnl-inclination">Inclinaison oblique (<span id="pnl-inclination-value" class="tabular">${inclinationDeg}°</span>)</label>
+                <input id="pnl-inclination" type="range" min="0" max="90" step="1" value="${inclinationDeg}" />
+                <div class="meta-line">Repère auto 0° / 45° / 90° : les sommets s'aimantent en glissant.</div>
+              </div>
+            `
             : ''
         }
       </div>
@@ -942,7 +998,32 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
   }
 
   if (!activePage) return '';
+  const formatChoices = ['bd', 'manga', 'webtoon'];
+  if (ws.project.format === 'comics') formatChoices.unshift('comics');
   return `
+    <div class="inspector-group">
+      <h3 class="inspector-title">Projet</h3>
+      <div class="field">
+        <label for="proj-format">Format éditorial (modifiable)</label>
+        <select id="proj-format" class="select">
+          ${formatChoices
+            .map(
+              (id) =>
+                `<option value="${id}" ${ws.project.format === id ? 'selected' : ''}>${
+                  id === 'bd'
+                    ? 'BD franco-belge'
+                    : id === 'manga'
+                    ? 'Manga (RTL)'
+                    : id === 'webtoon'
+                    ? 'Webtoon vertical'
+                    : 'Comics US'
+                }</option>`
+            )
+            .join('')}
+        </select>
+      </div>
+    </div>
+
     <div class="inspector-group">
       <h3 class="inspector-title">Propriétés de la planche</h3>
       <div class="field">
@@ -989,20 +1070,93 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
   `;
 }
 
-function updateLiveShapeInDom(container, panel, vertices, edgeCurves) {
+function updateLiveShapeInDom(
+  container,
+  panel,
+  vertices,
+  edgeCurves,
+  cornerRadii = panel.cornerRadii
+) {
   const clipPathEl = container.querySelector(`#clip-path-${panel.id}`);
   const outlinePathEl = container.querySelector(`[data-outline-path="${panel.id}"]`);
+  const fillPathEl = container.querySelector(`[data-fill-path="${panel.id}"]`);
   const outlineSvgEl = outlinePathEl?.closest('.board-panel-outline-svg');
   const surfaceEl = container.querySelector(`[data-panel-surface="${panel.id}"]`);
   if (!surfaceEl) return;
 
-  const path01 = buildPanelSvgPathData(vertices, edgeCurves, 1, 1);
-  const path100 = buildPanelSvgPathData(vertices, edgeCurves, 100, 100);
+  const radii = parseCornerRadii(cornerRadii);
+  const hasRadii = radii.some((r) => Math.abs(r) > 0.2);
+  let path01;
+  let path100;
+  if (panel.clipPolygon) {
+    const verts = vertices || parsePolygonVertices(panel.clipPolygon);
+    const curves = edgeCurves || parseEdgeCurves(panel.edgeCurves, verts.length);
+    path01 = buildPanelSvgPathData(verts, curves, 1, 1);
+    path100 = buildPanelSvgPathData(verts, curves, 100, 100);
+  } else if (hasRadii) {
+    path01 = buildRoundedRectPathData(radii, 1, 1);
+    path100 = buildRoundedRectPathData(radii, 100, 100);
+  } else {
+    const rect = [
+      [0, 0],
+      [100, 0],
+      [100, 100],
+      [0, 100],
+    ];
+    const curves = edgeCurves || [0, 0, 0, 0];
+    path01 = buildPanelSvgPathData(rect, curves, 1, 1);
+    path100 = buildPanelSvgPathData(rect, curves, 100, 100);
+  }
+
   if (clipPathEl) clipPathEl.setAttribute('d', path01);
+  if (fillPathEl) fillPathEl.setAttribute('d', path100);
   if (outlinePathEl) outlinePathEl.setAttribute('d', path100);
   if (outlineSvgEl) outlineSvgEl.removeAttribute('hidden');
   surfaceEl.style.border = 'none';
+  surfaceEl.style.borderRadius = '0';
   surfaceEl.style.clipPath = `url(#clip-${panel.id})`;
+}
+
+function mergePanelUpdates(...lists) {
+  const map = new Map();
+  for (const list of lists) {
+    for (const item of list || []) {
+      const current = map.get(item.id) || {};
+      map.set(item.id, { ...current, ...item.patch });
+    }
+  }
+  return Array.from(map.entries()).map(([id, patch]) => ({ id, patch }));
+}
+
+function applyLiveSiblingUpdate(container, pagePanels, update) {
+  const panelEl = container.querySelector(`[data-panel-id="${update.id}"]`);
+  const panel = pagePanels.find((p) => p.id === update.id);
+  if (!panelEl || !panel) return;
+  const patch = update.patch || {};
+  if (
+    patch.x !== undefined ||
+    patch.y !== undefined ||
+    patch.w !== undefined ||
+    patch.h !== undefined
+  ) {
+    panelEl.style.left = `${patch.x ?? panel.x}%`;
+    panelEl.style.top = `${patch.y ?? panel.y}%`;
+    panelEl.style.width = `${patch.w ?? panel.w}%`;
+    panelEl.style.height = `${patch.h ?? panel.h}%`;
+  }
+  const verts =
+    patch.clipPolygon !== undefined
+      ? parsePolygonVertices(patch.clipPolygon)
+      : parsePolygonVertices(panel.clipPolygon);
+  const curves =
+    patch.edgeCurves !== undefined
+      ? parseEdgeCurves(patch.edgeCurves, verts.length)
+      : parseEdgeCurves(panel.edgeCurves, verts.length);
+  const radii =
+    patch.cornerRadii !== undefined
+      ? parseCornerRadii(patch.cornerRadii)
+      : parseCornerRadii(panel.cornerRadii);
+  updateLiveShapeInDom(container, panel, verts, curves, radii);
 }
 
 function bindBoardEvents(
@@ -1022,6 +1176,30 @@ function bindBoardEvents(
   const fixedGap = state.fixedGap !== false;
 
   // Page tabs & top toolbar
+  container.querySelector('[data-go-home]')?.addEventListener('click', () => actions.goHome());
+
+  container.querySelector('[data-toggle-ink]')?.addEventListener('click', async () => {
+    try {
+      await apiRequest('PATCH', `/api/projects/${encodeURIComponent(ws.project.id)}`, {
+        grayscale: !ws.project.grayscale,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  container.querySelector('[data-toggle-tone]')?.addEventListener('click', async () => {
+    try {
+      await apiRequest('PATCH', `/api/projects/${encodeURIComponent(ws.project.id)}`, {
+        screentone: !ws.project.screentone,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
   container.querySelectorAll('[data-select-page]').forEach((btn) => {
     btn.addEventListener('click', () => actions.selectPage(btn.dataset.selectPage));
   });
@@ -1282,6 +1460,86 @@ function bindBoardEvents(
         }
       }
 
+      if (panel.clipPolygon) {
+        items.push({ separator: true });
+        items.push({
+          label: 'Incliner la coupe à 45°',
+          onSelect: async () => {
+            const verts = parsePolygonVertices(panel.clipPolygon);
+            const edgeIdx = findObliqueEdgeIndex(verts);
+            if (edgeIdx < 0) return;
+            const nextVerts = setEdgeInclinationDeg(
+              verts.map((v) => [...v]),
+              edgeIdx,
+              45
+            );
+            const curves = parseEdgeCurves(panel.edgeCurves, nextVerts.length);
+            const sibUpdates = computeObliqueSiblingAdaptation(
+              pagePanels,
+              panelId,
+              verts,
+              nextVerts,
+              curves,
+              { fixedGap }
+            );
+            await apiRequest(
+              'PATCH',
+              `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`,
+              {
+                updates: mergePanelUpdates(
+                  [
+                    {
+                      id: panelId,
+                      patch: { clipPolygon: formatPolygonVertices(nextVerts) },
+                    },
+                  ],
+                  sibUpdates
+                ),
+              }
+            );
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Coupe inclinée à 45°.', 'success');
+          },
+        });
+      }
+
+      if (!panel.clipPolygon) {
+        items.push({ separator: true });
+        items.push({
+          label: 'Arrondir les quatre coins',
+          onSelect: async () => {
+            const radii = [12, 12, 12, 12];
+            const sibUpdates = computeRectShapeSiblingAdaptation(
+              pagePanels,
+              panelId,
+              [0, 0, 0, 0],
+              radii,
+              { fixedGap }
+            );
+            await apiRequest(
+              'PATCH',
+              `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`,
+              {
+                updates: mergePanelUpdates(
+                  [
+                    {
+                      id: panelId,
+                      patch: {
+                        cornerRadii: formatCornerRadii(radii),
+                        edgeCurves: null,
+                      },
+                    },
+                  ],
+                  sibUpdates
+                ),
+              }
+            );
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Coins arrondis.', 'success');
+          },
+        });
+      }
+
       if (hasNonDefaultShape(panel)) {
         items.push({ separator: true });
         items.push({
@@ -1290,6 +1548,7 @@ function bindBoardEvents(
             await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
               clipPolygon: null,
               edgeCurves: null,
+              cornerRadii: null,
             });
             await actions.refreshWorkspace(activePage?.id);
             showToast('Bords droits rétablis.');
@@ -1425,6 +1684,7 @@ function bindBoardEvents(
         e.target.dataset.resizePanel ||
         e.target.dataset.vertexPanel ||
         e.target.dataset.curvePanel ||
+        e.target.dataset.cornerPanel ||
         e.target.closest('.panel-floating-bar')
       ) {
         return;
@@ -1675,6 +1935,7 @@ function bindBoardEvents(
           Math.max(0, Math.min(100, Math.round((origVerts[idx][0] + dxLocal) * 10) / 10)),
           Math.max(0, Math.min(100, Math.round((origVerts[idx][1] + dyLocal) * 10) / 10)),
         ];
+        latestVerts = snapVertexAngleTo45(latestVerts, idx, 4);
         handle.style.left = `${latestVerts[idx][0]}%`;
         handle.style.top = `${latestVerts[idx][1]}%`;
         updateLiveShapeInDom(container, panel, latestVerts, curves);
@@ -1688,29 +1949,21 @@ function bindBoardEvents(
           { fixedGap }
         );
         for (const u of latestSibUpdates) {
-          const sib = pagePanels.find((p) => p.id === u.id);
-          if (!sib) continue;
-          updateLiveShapeInDom(
-            container,
-            sib,
-            parsePolygonVertices(u.patch.clipPolygon),
-            parseEdgeCurves(u.patch.edgeCurves)
-          );
+          applyLiveSiblingUpdate(container, pagePanels, u);
         }
       };
 
       const onUp = async () => {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
-        const updates = [
+        const updates = mergePanelUpdates([
           {
             id: panelId,
             patch: {
               clipPolygon: formatPolygonVertices(latestVerts),
             },
           },
-          ...latestSibUpdates,
-        ];
+        ], latestSibUpdates);
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
         });
@@ -1722,7 +1975,8 @@ function bindBoardEvents(
     });
   });
 
-  // Edge Curve Handles (drag mid-edge diamond to curve borders + adapt oblique sibling)
+  // Edge Curve Handles (drag mid-edge diamond to curve borders + adapt neighbours).
+  // A simple click toggles the edge between straight and curved.
   container.querySelectorAll('[data-curve-panel]').forEach((handle) => {
     handle.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
@@ -1734,18 +1988,20 @@ function bindBoardEvents(
 
       const verts = parsePolygonVertices(panel.clipPolygon);
       const origCurves = parseEdgeCurves(panel.edgeCurves, verts.length);
+      const origRadii = parseCornerRadii(panel.cornerRadii);
       const p0 = verts[idx];
       const p1 = verts[(idx + 1) % verts.length];
       const baseGeo = computeEdgeGeometry(p0, p1, origCurves[idx], 1, 1);
 
       let latestCurves = [...origCurves];
-      let latestSibUpdates = [];
+      let moved = false;
       const startX = e.clientX;
       const startY = e.clientY;
       const panelPxW = Math.max(24, (panel.w / 100) * contentW);
       const panelPxH = Math.max(24, (panel.h / 100) * contentH);
 
       const onMove = (me) => {
+        if (Math.hypot(me.clientX - startX, me.clientY - startY) > 3) moved = true;
         const dxLocal = ((me.clientX - startX) / panelPxW) * 100;
         const dyLocal = ((me.clientY - startY) / panelPxH) * 100;
         const deltaCurve = dxLocal * baseGeo.nx + dyLocal * baseGeo.ny;
@@ -1757,41 +2013,169 @@ function bindBoardEvents(
         const curGeo = computeEdgeGeometry(p0, p1, latestCurves[idx], 1, 1);
         handle.style.left = `${curGeo.hx}%`;
         handle.style.top = `${curGeo.hy}%`;
-        updateLiveShapeInDom(container, panel, verts, latestCurves);
+        updateLiveShapeInDom(container, panel, verts, latestCurves, origRadii);
 
-        latestSibUpdates = computeObliqueSiblingAdaptation(
+        const rectSibs = computeRectShapeSiblingAdaptation(
           pagePanels,
           panelId,
-          verts,
-          verts,
           latestCurves,
+          origRadii,
           { fixedGap }
         );
-        for (const u of latestSibUpdates) {
-          const sib = pagePanels.find((p) => p.id === u.id);
-          if (!sib) continue;
-          updateLiveShapeInDom(
-            container,
-            sib,
-            parsePolygonVertices(u.patch.clipPolygon),
-            parseEdgeCurves(u.patch.edgeCurves)
-          );
+        const obliqueSibs = panel.clipPolygon
+          ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
+              fixedGap,
+            })
+          : [];
+        for (const u of mergePanelUpdates(rectSibs, obliqueSibs)) {
+          applyLiveSiblingUpdate(container, pagePanels, u);
         }
       };
 
       const onUp = async () => {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
-        const updates = [
-          {
-            id: panelId,
-            patch: {
-              clipPolygon: panel.clipPolygon || formatPolygonVertices(verts),
-              edgeCurves: JSON.stringify(latestCurves),
+        if (!moved) {
+          latestCurves[idx] = Math.abs(latestCurves[idx]) > 0.2 ? 0 : 12;
+        }
+        const rectSibs = computeRectShapeSiblingAdaptation(
+          pagePanels,
+          panelId,
+          latestCurves,
+          origRadii,
+          { fixedGap }
+        );
+        const obliqueSibs = panel.clipPolygon
+          ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
+              fixedGap,
+            })
+          : [];
+        const updates = mergePanelUpdates(
+          [
+            {
+              id: panelId,
+              patch: {
+                edgeCurves: JSON.stringify(latestCurves),
+                cornerRadii: formatCornerRadii(origRadii),
+              },
             },
-          },
-          ...latestSibUpdates,
-        ];
+          ],
+          rectSibs,
+          obliqueSibs
+        );
+        await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+          updates,
+        });
+        await actions.refreshWorkspace(activePage?.id);
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // Corner Handles: drag outward to round "en avant" (the panel bounding rect
+  // grows so the arc can bulge), drag inward to round "en arrière" (the corner
+  // is cut inside the panel). A simple click toggles square <-> rounded.
+  const CORNER_DIRS = [
+    [-1, -1],
+    [1, -1],
+    [1, 1],
+    [-1, 1],
+  ];
+  container.querySelectorAll('[data-corner-panel]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const panelId = handle.dataset.cornerPanel;
+      const idx = Number(handle.dataset.cornerIdx);
+      const panel = pagePanels.find((p) => p.id === panelId);
+      const panelEl = container.querySelector(`[data-panel-id="${panelId}"]`);
+      if (!panel || !panelEl || panel.clipPolygon) return;
+
+      const origRect = { x: panel.x, y: panel.y, w: panel.w, h: panel.h };
+      const origRadii = parseCornerRadii(panel.cornerRadii);
+      const baseRect = resolveCornerShapeRect(origRect, origRadii);
+      const startRadius = origRadii[idx];
+      const dir = CORNER_DIRS[idx] || [1, 1];
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const panelPxW = Math.max(24, (panel.w / 100) * contentW);
+      const panelPxH = Math.max(24, (panel.h / 100) * contentH);
+      let latestRect = { ...origRect };
+      let latestRadii = [...origRadii];
+      let moved = false;
+
+      const rectForRadii = (radii) => applyCornerShapeRect(baseRect, radii);
+
+      const applyCornerShape = (radii, rect) => {
+        panelEl.style.left = `${rect.x}%`;
+        panelEl.style.top = `${rect.y}%`;
+        panelEl.style.width = `${rect.w}%`;
+        panelEl.style.height = `${rect.h}%`;
+        updateLiveShapeInDom(container, panel, null, null, radii);
+        const adjacents = computeAdjacentPanelsOnResize(pagePanels, panelId, origRect, rect, {
+          fixedGap,
+        });
+        for (const u of adjacents) applyLiveSiblingUpdate(container, pagePanels, u);
+        const shapeSibs = computeRectShapeSiblingAdaptation(
+          pagePanels,
+          panelId,
+          [0, 0, 0, 0],
+          radii,
+          { fixedGap }
+        );
+        for (const u of shapeSibs) applyLiveSiblingUpdate(container, pagePanels, u);
+        return { adjacents, shapeSibs };
+      };
+
+      const onMove = (me) => {
+        if (Math.hypot(me.clientX - startX, me.clientY - startY) > 3) moved = true;
+        const dxLocal = ((me.clientX - startX) / panelPxW) * 100;
+        const dyLocal = ((me.clientY - startY) / panelPxH) * 100;
+        const outward = (dxLocal * dir[0] + dyLocal * dir[1]) / 2;
+        // Outward drag -> negative radius (forward/expanding). Inward -> positive.
+        const signed = Math.max(-30, Math.min(30, startRadius - outward));
+        latestRadii = [...origRadii];
+        latestRadii[idx] = Math.round(signed * 10) / 10;
+        latestRect = rectForRadii(latestRadii);
+        applyCornerShape(latestRadii, latestRect);
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+
+        if (!moved) {
+          latestRadii = [...origRadii];
+          latestRadii[idx] = Math.abs(startRadius) > 0.2 ? 0 : 10;
+          latestRect = rectForRadii(latestRadii);
+        }
+
+        const adjacents = computeAdjacentPanelsOnResize(pagePanels, panelId, origRect, latestRect, {
+          fixedGap,
+        });
+        const shapeSibs = computeRectShapeSiblingAdaptation(
+          pagePanels,
+          panelId,
+          [0, 0, 0, 0],
+          latestRadii,
+          { fixedGap }
+        );
+        const updates = mergePanelUpdates(
+          [
+            {
+              id: panelId,
+              patch: {
+                ...latestRect,
+                cornerRadii: formatCornerRadii(latestRadii),
+                edgeCurves: null,
+              },
+            },
+          ],
+          adjacents,
+          shapeSibs
+        );
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
         });
@@ -2205,10 +2589,50 @@ function bindBoardEvents(
       });
     });
 
+    container.querySelector('#pnl-inclination')?.addEventListener('input', (e) => {
+      const valueEl = container.querySelector('#pnl-inclination-value');
+      if (valueEl) valueEl.textContent = `${snapAngleTo45(Number(e.target.value), 4)}°`;
+    });
+
+    container.querySelector('#pnl-inclination')?.addEventListener('change', async (e) => {
+      const verts = parsePolygonVertices(selectedPanel.clipPolygon);
+      const edgeIdx = findObliqueEdgeIndex(verts);
+      if (edgeIdx < 0) return;
+      const target = snapAngleTo45(Number(e.target.value), 4);
+      const nextVerts = setEdgeInclinationDeg(
+        verts.map((v) => [...v]),
+        edgeIdx,
+        target
+      );
+      const curves = parseEdgeCurves(selectedPanel.edgeCurves, nextVerts.length);
+      const sibUpdates = computeObliqueSiblingAdaptation(
+        pagePanels,
+        selectedPanel.id,
+        verts,
+        nextVerts,
+        curves,
+        { fixedGap }
+      );
+      const updates = mergePanelUpdates(
+        [
+          {
+            id: selectedPanel.id,
+            patch: { clipPolygon: formatPolygonVertices(nextVerts) },
+          },
+        ],
+        sibUpdates
+      );
+      await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+        updates,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    });
+
     container.querySelector('#btn-reset-polygon')?.addEventListener('click', async () => {
       await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
         clipPolygon: null,
         edgeCurves: null,
+        cornerRadii: null,
       });
       await actions.refreshWorkspace(activePage?.id);
     });
@@ -2415,6 +2839,18 @@ function bindBoardEvents(
   }
 
   if (!selectedPanel && !selectedBubble && activePage) {
+    container.querySelector('#proj-format')?.addEventListener('change', async (e) => {
+      try {
+        await apiRequest('PATCH', `/api/projects/${encodeURIComponent(ws.project.id)}`, {
+          format: e.target.value,
+        });
+        await actions.refreshWorkspace(activePage.id);
+        showToast('Format du projet mis à jour.', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
     container.querySelector('#pg-title')?.addEventListener('change', async (e) => {
       await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}`, {
         title: e.target.value,

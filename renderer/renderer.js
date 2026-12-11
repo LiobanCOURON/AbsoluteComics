@@ -1,11 +1,7 @@
 import { apiRequest } from './modules/api.js';
 import { showToast } from './modules/ui-helpers.js';
-import { renderProjectsView, openNewProjectModal } from './modules/views/projects-view.js';
-import { renderScriptView } from './modules/views/script-view.js';
+import { renderProjectsView } from './modules/views/projects-view.js';
 import { renderBoardView } from './modules/views/board-view.js';
-import { renderLibraryView } from './modules/views/library-view.js';
-import { renderExportView } from './modules/views/export-view.js';
-import { openAiSettingsModal } from './modules/modals/ai-settings-modal.js';
 
 const state = {
   view: 'projects',
@@ -15,7 +11,6 @@ const state = {
   selectedPanelId: null,
   selectedBubbleId: null,
   projectFilter: 'all',
-  libraryFilter: 'all',
   boardZoom: 0.3,
   boardMode: 'resize',
   fixedGap: true,
@@ -31,62 +26,35 @@ const state = {
 
 const mainEl = document.getElementById('app-main');
 
-function updateNavBar() {
-  const hasProject = Boolean(state.workspace);
-  document.querySelectorAll('.nav-link[data-nav]').forEach((btn) => {
-    const target = btn.dataset.nav;
-    btn.classList.toggle('is-active', state.view === target);
-    if (target !== 'projects') {
-      btn.disabled = !hasProject;
-    }
-  });
-
-  const btnInk = document.getElementById('btn-toggle-ink');
-  const btnTone = document.getElementById('btn-toggle-tone');
-  if (btnInk) {
-    btnInk.hidden = !hasProject;
-    btnInk.setAttribute('aria-pressed', String(Boolean(state.workspace?.project.grayscale)));
-  }
-  if (btnTone) {
-    btnTone.hidden = !hasProject;
-    btnTone.setAttribute('aria-pressed', String(Boolean(state.workspace?.project.screentone)));
-  }
-}
-
 async function renderCurrentView() {
-  updateNavBar();
   if (!mainEl) return;
 
-  if (state.view === 'projects') {
-    renderProjectsView(mainEl, state, actions);
-  } else if (state.view === 'script') {
-    renderScriptView(mainEl, state, actions);
-  } else if (state.view === 'board') {
+  if (state.view === 'board' && state.workspace) {
     renderBoardView(mainEl, state, actions);
-  } else if (state.view === 'library') {
-    renderLibraryView(mainEl, state, actions);
-  } else if (state.view === 'export') {
-    await renderExportView(mainEl, state);
+  } else {
+    state.view = 'projects';
+    renderProjectsView(mainEl, state, actions);
   }
 }
 
 const actions = {
   setView(view) {
-    if (view !== 'projects' && !state.workspace) {
-      showToast('Ouvrez ou créez un projet pour accéder à cet onglet.');
+    if (view === 'board' && !state.workspace) {
+      showToast('Ouvrez ou créez un projet pour accéder à l’atelier.');
       return;
     }
-    state.view = view;
+    state.view = view === 'board' ? 'board' : 'projects';
     renderCurrentView();
+  },
+
+  goHome() {
+    state.view = 'projects';
+    renderCurrentView();
+    window.scrollTo(0, 0);
   },
 
   setProjectFilter(filter) {
     state.projectFilter = filter;
-    renderCurrentView();
-  },
-
-  setLibraryFilter(filter) {
-    state.libraryFilter = filter;
     renderCurrentView();
   },
 
@@ -171,6 +139,7 @@ const actions = {
       state.selectedBubbleId = null;
       state.view = nextView;
       await renderCurrentView();
+      window.scrollTo(0, 0);
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -187,7 +156,6 @@ const actions = {
       const targetPage = preferredPageId || state.activePageId;
       const exists = ws.pages.some((p) => p.id === targetPage);
       state.activePageId = exists ? targetPage : ws.pages[0]?.id || null;
-      updateNavBar();
       if (rerender) {
         await renderCurrentView();
       }
@@ -216,51 +184,11 @@ const actions = {
     state.selectedBubbleId = null;
     state.view = 'board';
     await renderCurrentView();
+    window.scrollTo(0, 0);
   },
 };
 
 async function init() {
-  document.querySelectorAll('[data-nav]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      e.preventDefault();
-      actions.setView(el.dataset.nav);
-    });
-  });
-
-  document.getElementById('btn-new-project')?.addEventListener('click', () => {
-    openNewProjectModal(actions.onProjectCreated);
-  });
-
-  document.getElementById('btn-open-generator')?.addEventListener('click', () => {
-    openAiSettingsModal();
-  });
-
-  document.getElementById('btn-toggle-ink')?.addEventListener('click', async () => {
-    if (!state.workspace) return;
-    const nextVal = !state.workspace.project.grayscale;
-    try {
-      await apiRequest('PATCH', `/api/projects/${encodeURIComponent(state.workspace.project.id)}`, {
-        grayscale: nextVal,
-      });
-      await actions.refreshWorkspace(state.activePageId);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
-  document.getElementById('btn-toggle-tone')?.addEventListener('click', async () => {
-    if (!state.workspace) return;
-    const nextVal = !state.workspace.project.screentone;
-    try {
-      await apiRequest('PATCH', `/api/projects/${encodeURIComponent(state.workspace.project.id)}`, {
-        screentone: nextVal,
-      });
-      await actions.refreshWorkspace(state.activePageId);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
   try {
     const res = await apiRequest('GET', '/api/projects');
     state.projects = res.projects || [];

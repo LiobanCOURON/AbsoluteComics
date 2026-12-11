@@ -6,6 +6,7 @@ import {
   buildPanelSvgPathData,
   buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
+  computeCanonicalGapRealignment,
   computeEdgeGeometry,
   computeObliqueSiblingAdaptation,
   computePanelShapeOverflow,
@@ -1177,6 +1178,22 @@ function mergePanelUpdates(...lists) {
   return Array.from(map.entries()).map(([id, patch]) => ({ id, patch }));
 }
 
+// Recalage complet après chaque déformation : rejoue les mises à jour sur les
+// cases en mémoire, puis remet à l'écart canonique toute ligne de gouttière
+// proche (écarts dérivés et chevauchements compris) avant la sauvegarde. La
+// case déformée est ancrée : elle définit le nouvel état et n'est jamais
+// reposée elle-même.
+function withCanonicalRealignment(pagePanels, updates, anchoredPanelId, gapPct) {
+  const patched = pagePanels.map((p) => {
+    const u = (updates || []).find((v) => v.id === p.id);
+    return u ? { ...p, ...u.patch } : p;
+  });
+  return mergePanelUpdates(
+    updates,
+    computeCanonicalGapRealignment(patched, [anchoredPanelId], { gapPct })
+  );
+}
+
 function applyLiveSiblingUpdate(container, pagePanels, update) {
   const panelEl = container.querySelector(`[data-panel-id="${update.id}"]`);
   const panel = pagePanels.find((p) => p.id === update.id);
@@ -1810,9 +1827,15 @@ function bindBoardEvents(
         if (moved) {
           const dx = Math.round((latestX - origX) * 10) / 10;
           const dy = Math.round((latestY - origY) * 10) / 10;
-          await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
-            x: latestX,
-            y: latestY,
+          // Déplacement libre : la case déplacée est ancrée, le recalage
+          // repousse uniquement les cases trop proches ou chevauchantes.
+          await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+            updates: withCanonicalRealignment(
+              pagePanels,
+              [{ id: panelId, patch: { x: latestX, y: latestY } }],
+              panelId,
+              gapPct
+            ),
           });
           // Move locked bubbles attached to this panel
           const lockedBubbles = pageBubbles.filter((b) => b.panelId === panelId && b.positionLocked);
@@ -1914,7 +1937,15 @@ function bindBoardEvents(
       const onUp = async () => {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
-        const updates = [{ id: panelId, patch: latestRect }, ...latestAdjacents];
+        // Recalage complet : au-delà des adjacentes immédiates, toute ligne de
+        // gouttière dérivée (écart dérivé ou chevauchement) est remise à
+        // l'écart canonique avant la sauvegarde.
+        const updates = withCanonicalRealignment(
+          pagePanels,
+          [{ id: panelId, patch: latestRect }, ...latestAdjacents],
+          panelId,
+          gapPct
+        );
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
         });
@@ -1975,14 +2006,19 @@ function bindBoardEvents(
       const onUp = async () => {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
-        const updates = mergePanelUpdates([
-          {
-            id: panelId,
-            patch: {
-              clipPolygon: formatPolygonVertices(latestVerts),
+        const updates = withCanonicalRealignment(
+          pagePanels,
+          mergePanelUpdates([
+            {
+              id: panelId,
+              patch: {
+                clipPolygon: formatPolygonVertices(latestVerts),
+              },
             },
-          },
-        ], latestSibUpdates);
+          ], latestSibUpdates),
+          panelId,
+          gapPct
+        );
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
         });
@@ -2074,19 +2110,24 @@ function bindBoardEvents(
               edgeModes: origModes,
             })
           : [];
-        const updates = mergePanelUpdates(
-          [
-            {
-              id: panelId,
-              patch: {
-                edgeCurves: JSON.stringify(latestCurves),
-                edgeModes: formatEdgeModes(origModes, verts.length),
-                cornerRadii: formatCornerRadii(origRadii),
+        const updates = withCanonicalRealignment(
+          pagePanels,
+          mergePanelUpdates(
+            [
+              {
+                id: panelId,
+                patch: {
+                  edgeCurves: JSON.stringify(latestCurves),
+                  edgeModes: formatEdgeModes(origModes, verts.length),
+                  cornerRadii: formatCornerRadii(origRadii),
+                },
               },
-            },
-          ],
-          rectSibs,
-          obliqueSibs
+            ],
+            rectSibs,
+            obliqueSibs
+          ),
+          panelId,
+          gapPct
         );
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
@@ -2123,19 +2164,24 @@ function bindBoardEvents(
             edgeModes: modes,
           })
         : [];
-      const updates = mergePanelUpdates(
-        [
-          {
-            id: panelId,
-            patch: {
-              edgeCurves: JSON.stringify(curves),
-              edgeModes: formatEdgeModes(modes, vertsNow.length),
-              cornerRadii: formatCornerRadii(radii),
+      const updates = withCanonicalRealignment(
+        pagePanels,
+        mergePanelUpdates(
+          [
+            {
+              id: panelId,
+              patch: {
+                edgeCurves: JSON.stringify(curves),
+                edgeModes: formatEdgeModes(modes, vertsNow.length),
+                cornerRadii: formatCornerRadii(radii),
+              },
             },
-          },
-        ],
-        rectSibs,
-        obliqueSibs
+          ],
+          rectSibs,
+          obliqueSibs
+        ),
+        panelId,
+        gapPct
       );
       await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
         updates,
@@ -2240,19 +2286,24 @@ function bindBoardEvents(
           latestRadii,
           { fixedGap, gapPct }
         );
-        const updates = mergePanelUpdates(
-          [
-            {
-              id: panelId,
-              patch: {
-                ...latestRect,
-                cornerRadii: formatCornerRadii(latestRadii),
-                edgeCurves: null,
+        const updates = withCanonicalRealignment(
+          pagePanels,
+          mergePanelUpdates(
+            [
+              {
+                id: panelId,
+                patch: {
+                  ...latestRect,
+                  cornerRadii: formatCornerRadii(latestRadii),
+                  edgeCurves: null,
+                },
               },
-            },
-          ],
-          adjacents,
-          shapeSibs
+            ],
+            adjacents,
+            shapeSibs
+          ),
+          panelId,
+          gapPct
         );
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
@@ -2662,8 +2713,30 @@ function bindBoardEvents(
   if (selectedPanel) {
     container.querySelectorAll('[data-pnl-num]').forEach((input) => {
       input.addEventListener('change', async () => {
-        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
-          [input.dataset.pnlNum]: Number(input.value),
+        const field = input.dataset.pnlNum;
+        const value = Number(input.value);
+        const origRect = {
+          x: selectedPanel.x,
+          y: selectedPanel.y,
+          w: selectedPanel.w,
+          h: selectedPanel.h,
+        };
+        const newRect = { ...origRect, [field]: value };
+        // Champs Inspecteur : même adaptation que les poignées + recalage complet.
+        const adjacents = computeAdjacentPanelsOnResize(
+          pagePanels,
+          selectedPanel.id,
+          origRect,
+          newRect,
+          { fixedGap, gapPct }
+        );
+        await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+          updates: withCanonicalRealignment(
+            pagePanels,
+            [{ id: selectedPanel.id, patch: newRect }, ...adjacents],
+            selectedPanel.id,
+            gapPct
+          ),
         });
         await actions.refreshWorkspace(activePage?.id);
       });

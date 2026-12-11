@@ -23,6 +23,7 @@ import {
   buildPanelSvgPathData,
   buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
+  computeCanonicalGapRealignment,
   computeNewPanelPlacement,
   computeObliqueSiblingAdaptation,
   computePanelShapeOverflow,
@@ -539,4 +540,38 @@ test('computeNewPanelPlacement returns null on a full page and full frame on an 
     Math.min(...seps) >= 2.4 - 0.01 && Math.min(...seps) <= 2.4 + 0.6,
     `separations=${seps}`
   );
+});
+
+test('computeCanonicalGapRealignment snaps a drifted gap back to the canonical gutter', () => {
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 46, h: 40 },
+    { id: 'b', x: 51, y: 0, w: 24, h: 40 }, // écart dérivé : 5 au lieu de 2.4
+    { id: 'c', x: 77.4, y: 0, w: 22.6, h: 40 }, // déjà canonique derrière b
+  ];
+  const updates = computeCanonicalGapRealignment(panels, [], { gapPct: 2.4 });
+  const byId = Object.fromEntries(updates.map((u) => [u.id, u.patch]));
+  assert.equal(byId.b.x, 48.4); // 46 + 2.4
+  assert.equal(byId.b.w, 26.6); // bord droit 75 conservé
+  assert.equal(byId.c, undefined); // c reste à l'écart canonique du nouveau bord de b
+});
+
+test('computeCanonicalGapRealignment pushes back a panel overlapping the deformed one', () => {
+  // Page réelle : Case 7 (bas à 60) chevauche la Case 6 (haut à 54.6) de 5.4.
+  const panels = [
+    { id: 'seven', x: 53.5, y: 0, w: 46.5, h: 60 },
+    { id: 'six', x: 53.5, y: 54.6, w: 46.5, h: 45.4 },
+  ];
+  const updates = computeCanonicalGapRealignment(panels, ['seven'], { gapPct: 1.5 });
+  const byId = Object.fromEntries(updates.map((u) => [u.id, u.patch]));
+  assert.equal(byId.six.y, 61.5); // bas de la Case 7 (60) + écart canonique 1.5
+  assert.equal(byId.six.h, 38.5); // bord bas (100) conservé
+  assert.equal(byId.seven, undefined); // la case déformée (ancrée) ne bouge plus
+});
+
+test('computeCanonicalGapRealignment leaves intentional wide gaps untouched', () => {
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 40, h: 50 },
+    { id: 'b', x: 55, y: 0, w: 45, h: 50 }, // écart volontaire de 15 (> bande de détection)
+  ];
+  assert.deepEqual(computeCanonicalGapRealignment(panels, [], { gapPct: 1.5 }), []);
 });

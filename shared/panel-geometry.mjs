@@ -1003,6 +1003,107 @@ export function computeRectShapeSiblingAdaptation(
     }));
 }
 
+/**
+ * Full canonical-gap realignment ("recalage") run after every deformation:
+ * compares every pair of panels facing each other across a near-canonical gap
+ * (overlaps and drifted gaps within the detection band included) and
+ * re-establishes the exact canonical gap. For each pair the far-side panel
+ * adapts: the right-hand panel of a horizontal pair moves its left (near) edge
+ * to the greatest facing right edge + GAP, its right (far) edge staying fixed
+ * ("s'adapte au plus grand") ; same rule vertically for the lower panel.
+ * Anchored panels (the one just deformed) never move but still push their
+ * neighbours. Iterated a few rounds so repairs propagate along the gutter
+ * lines (an adapted panel becomes the facing neighbour of the next one).
+ * Intentional wide gaps beyond detectMax are left untouched, so the pass only
+ * snaps lines that were meant to share the canonical gutter.
+ *
+ * @param {Array<{id: string, x: number, y: number, w: number, h: number}>} panels
+ * @param {string[]} anchoredIds ids frozen in place (the deformed panel(s))
+ * @param {{gapPct?: number, minSize?: number, maxGap?: number}} opts
+ * @returns {Array<{id: string, patch: {x?: number, y?: number, w?: number, h?: number}}>}
+ */
+export function computeCanonicalGapRealignment(
+  panels,
+  anchoredIds = [],
+  { gapPct = FIXED_GAP_PCT, minSize = 8, maxGap = 6.5 } = {}
+) {
+  const GAP = resolveFixedGapPct(gapPct);
+  const detectMax = Math.max(maxGap, GAP + 1.5);
+  const anchored = new Set(anchoredIds);
+
+  // Mutable working copies of every rect.
+  const rects = new Map();
+  for (const p of panels) rects.set(p.id, { x: p.x, y: p.y, w: p.w, h: p.h });
+  const rectOf = (p) => rects.get(p.id);
+  const overlap1D = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1) > 1.5;
+
+  const MAX_ROUNDS = 6;
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    let changed = false;
+
+    // Horizontal gutter lines: every panel whose left edge sits within the
+    // detection band of a facing right edge (canonical, drifted or overlapping)
+    // is re-seated one canonical gap after the greatest of them.
+    for (const b of panels) {
+      if (anchored.has(b.id)) continue;
+      const rb = rectOf(b);
+      let maxExtent = -Infinity;
+      for (const a of panels) {
+        if (a.id === b.id) continue;
+        const ra = rectOf(a);
+        const gap = rb.x - (ra.x + ra.w);
+        if (gap < -detectMax || gap > detectMax) continue;
+        if (!overlap1D(ra.y, ra.y + ra.h, rb.y, rb.y + rb.h)) continue;
+        maxExtent = Math.max(maxExtent, ra.x + ra.w);
+      }
+      if (!Number.isFinite(maxExtent)) continue;
+      const targetX = clamp(round1(maxExtent + GAP), 0, rb.x + rb.w - minSize);
+      if (Math.abs(targetX - rb.x) > 0.05) {
+        rb.w = Math.max(minSize, round1(rb.x + rb.w - targetX));
+        rb.x = targetX;
+        changed = true;
+      }
+    }
+
+    // Vertical gutter lines: same rule for the lower panel of every pair.
+    for (const b of panels) {
+      if (anchored.has(b.id)) continue;
+      const rb = rectOf(b);
+      let maxExtent = -Infinity;
+      for (const a of panels) {
+        if (a.id === b.id) continue;
+        const ra = rectOf(a);
+        const gap = rb.y - (ra.y + ra.h);
+        if (gap < -detectMax || gap > detectMax) continue;
+        if (!overlap1D(ra.x, ra.x + ra.w, rb.x, rb.x + rb.w)) continue;
+        maxExtent = Math.max(maxExtent, ra.y + ra.h);
+      }
+      if (!Number.isFinite(maxExtent)) continue;
+      const targetY = clamp(round1(maxExtent + GAP), 0, rb.y + rb.h - minSize);
+      if (Math.abs(targetY - rb.y) > 0.05) {
+        rb.h = Math.max(minSize, round1(rb.y + rb.h - targetY));
+        rb.y = targetY;
+        changed = true;
+      }
+    }
+
+    if (!changed) break;
+  }
+
+  const updates = [];
+  for (const p of panels) {
+    if (anchored.has(p.id)) continue;
+    const rb = rects.get(p.id);
+    const patch = {};
+    if (Math.abs(rb.x - p.x) > 0.05) patch.x = rb.x;
+    if (Math.abs(rb.y - p.y) > 0.05) patch.y = rb.y;
+    if (Math.abs(rb.w - p.w) > 0.05) patch.w = rb.w;
+    if (Math.abs(rb.h - p.h) > 0.05) patch.h = rb.h;
+    if (Object.keys(patch).length > 0) updates.push({ id: p.id, patch });
+  }
+  return updates;
+}
+
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }

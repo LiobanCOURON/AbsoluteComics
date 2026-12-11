@@ -24,6 +24,7 @@ import {
   buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
   computeObliqueSiblingAdaptation,
+  computePanelShapeOverflow,
   computeRectShapeSiblingAdaptation,
   findPanelAtPoint,
   getInclinationDeg,
@@ -33,6 +34,68 @@ import {
   snapAngleTo45,
   snapVertexAngleTo45,
 } from './panel-geometry.mjs';
+
+test('peak edge mode renders two straight segments to the displaced midpoint', () => {
+  const rect = [
+    [0, 0],
+    [100, 0],
+    [100, 100],
+    [0, 100],
+  ];
+  const peak = buildPanelSvgPathData(rect, [20, 0, 0, 0], 100, 100, [
+    'peak',
+    'curve',
+    'curve',
+    'curve',
+  ]);
+  assert.ok(peak.includes('L 50.00 -20.00 L 100.00 0.00'), peak);
+  assert.ok(!peak.includes('Q'), peak);
+
+  const curved = buildPanelSvgPathData(rect, [20, 0, 0, 0], 100, 100, [
+    'curve',
+    'curve',
+    'curve',
+    'curve',
+  ]);
+  assert.ok(curved.includes('Q 50.00 -40.00 100.00 0.00'), curved);
+});
+
+test('computePanelShapeOverflow reports outward bulges only', () => {
+  const outward = computePanelShapeOverflow({ edgeCurves: '[20,0,0,0]' });
+  assert.equal(outward.top, 20);
+  assert.equal(outward.minY, -20);
+  assert.equal(outward.left, 0);
+  assert.equal(outward.right, 0);
+  assert.equal(outward.bottom, 0);
+
+  const inward = computePanelShapeOverflow({ edgeCurves: '[-20,0,0,0]' });
+  assert.equal(inward.top, 0);
+  assert.equal(inward.bottom, 0);
+
+  const plain = computePanelShapeOverflow({});
+  assert.deepEqual(
+    [plain.left, plain.top, plain.right, plain.bottom],
+    [0, 0, 0, 0]
+  );
+});
+
+test('computeRectShapeSiblingAdaptation mirrors the peak mode to the glued neighbour', () => {
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 48, h: 40 },
+    { id: 'b', x: 0, y: 42, w: 48, h: 58 },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(
+    panels,
+    'a',
+    [0, 0, -12, 0],
+    [0, 0, 0, 0],
+    { fixedGap: true, edgeModes: ['curve', 'curve', 'peak', 'curve'] }
+  );
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].id, 'b');
+  assert.equal(updates[0].patch.edgeModes, '["peak","curve","curve","curve"]');
+  assert.equal(updates[0].patch.edgeCurves, '[12,0,0,0]');
+});
 
 test('format presets include BD, Comics, Manga RTL, and Webtoon', () => {
   assert.equal(FORMAT_PRESETS.bd.readingDirection, 'ltr');

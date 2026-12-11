@@ -1,10 +1,12 @@
 import { resolveMediaUrl } from './api.js';
 import {
   computeEdgeGeometry,
+  computePanelShapeOverflow,
   hasCornerRadii,
   hasNonDefaultShape,
   parseCornerRadii,
   parseEdgeCurves,
+  parseEdgeModes,
   parsePolygonVertices,
 } from '/shared/panel-geometry.mjs';
 
@@ -221,6 +223,7 @@ function tracePanelShape(ctx, px, py, pw, ph, panel, scale) {
   if (panel.clipPolygon) {
     const verts = parsePolygonVertices(panel.clipPolygon);
     const curves = parseEdgeCurves(panel.edgeCurves, verts.length);
+    const modes = parseEdgeModes(panel.edgeModes, verts.length);
     const sx = pw / 100;
     const sy = ph / 100;
     ctx.beginPath();
@@ -230,7 +233,12 @@ function tracePanelShape(ctx, px, py, pw, ph, panel, scale) {
       const g = computeEdgeGeometry(p0, p1, curves[i], sx, sy);
       if (i === 0) ctx.moveTo(px + g.x0, py + g.y0);
       if (Math.abs(curves[i]) > 0.15) {
-        ctx.quadraticCurveTo(px + g.cx, py + g.cy, px + g.x1, py + g.y1);
+        if (modes[i] === 'peak') {
+          ctx.lineTo(px + g.hx, py + g.hy);
+          ctx.lineTo(px + g.x1, py + g.y1);
+        } else {
+          ctx.quadraticCurveTo(px + g.cx, py + g.cy, px + g.x1, py + g.y1);
+        }
       } else {
         ctx.lineTo(px + g.x1, py + g.y1);
       }
@@ -250,6 +258,7 @@ function tracePanelShape(ctx, px, py, pw, ph, panel, scale) {
   if (hasNonDefaultShape(panel)) {
     const verts = parsePolygonVertices(panel.clipPolygon);
     const curves = parseEdgeCurves(panel.edgeCurves, verts.length);
+    const modes = parseEdgeModes(panel.edgeModes, verts.length);
     const sx = pw / 100;
     const sy = ph / 100;
     ctx.beginPath();
@@ -259,7 +268,12 @@ function tracePanelShape(ctx, px, py, pw, ph, panel, scale) {
       const g = computeEdgeGeometry(p0, p1, curves[i], sx, sy);
       if (i === 0) ctx.moveTo(px + g.x0, py + g.y0);
       if (Math.abs(curves[i]) > 0.15) {
-        ctx.quadraticCurveTo(px + g.cx, py + g.cy, px + g.x1, py + g.y1);
+        if (modes[i] === 'peak') {
+          ctx.lineTo(px + g.hx, py + g.hy);
+          ctx.lineTo(px + g.x1, py + g.y1);
+        } else {
+          ctx.quadraticCurveTo(px + g.cx, py + g.cy, px + g.x1, py + g.y1);
+        }
       } else {
         ctx.lineTo(px + g.x1, py + g.y1);
       }
@@ -289,6 +303,23 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
     panels.map((p) => loadImage(resolveMediaUrl(p.mediaPath)))
   );
 
+  // Phase 1: paper backgrounds for every panel.
+  for (let i = 0; i < panels.length; i += 1) {
+    const panel = panels[i];
+    const px = margin + (panel.x / 100) * contentW;
+    const py = margin + (panel.y / 100) * contentH;
+    const pw = (panel.w / 100) * contentW;
+    const ph = (panel.h / 100) * contentH;
+    ctx.save();
+    tracePanelShape(ctx, px, py, pw, ph, panel, scale);
+    ctx.clip();
+    ctx.fillStyle = '#faf9f6';
+    ctx.fillRect(px - 600, py - 600, pw + 1200, ph + 1200);
+    ctx.restore();
+  }
+
+  // Phase 2: images — drawn after every background so an outward bulge
+  // ("excroissance") paints its artwork over the neighbour's paper.
   for (let i = 0; i < panels.length; i += 1) {
     const panel = panels[i];
     const img = loadedImages[i];
@@ -301,32 +332,36 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
     tracePanelShape(ctx, px, py, pw, ph, panel, scale);
     ctx.clip();
 
-    ctx.fillStyle = '#faf9f6';
-    ctx.fillRect(px - 600, py - 600, pw + 1200, ph + 1200);
-
     if (img) {
       if (project.grayscale) {
         ctx.filter = 'grayscale(100%) contrast(1.12)';
       }
       const zoom = Number(panel.imageZoom || 1);
+      // The image covers the shape's full extent (incl. outward bulges),
+      // then the panel clip crops it — same extended box as the board.
+      const ov = computePanelShapeOverflow(panel);
+      const boxX = px - (ov.left / 100) * pw;
+      const boxY = py - (ov.top / 100) * ph;
+      const boxW = pw * (1 + (ov.left + ov.right) / 100);
+      const boxH = ph * (1 + (ov.top + ov.bottom) / 100);
       const imgRatio = img.width / img.height;
-      const boxRatio = pw / ph;
+      const boxRatio = boxW / boxH;
       let drawW;
       let drawH;
       if (panel.imageFit === 'contain') {
         if (imgRatio > boxRatio) {
-          drawW = pw * zoom;
+          drawW = boxW * zoom;
           drawH = drawW / imgRatio;
         } else {
-          drawH = ph * zoom;
+          drawH = boxH * zoom;
           drawW = drawH * imgRatio;
         }
       } else {
         if (imgRatio > boxRatio) {
-          drawH = ph * zoom;
+          drawH = boxH * zoom;
           drawW = drawH * imgRatio;
         } else {
-          drawW = pw * zoom;
+          drawW = boxW * zoom;
           drawH = drawW / imgRatio;
         }
       }
@@ -335,23 +370,31 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
       // (l'image est rognée par le clip de la case, le fond reste visible).
       const posXPct = (50 + Number(panel.imageOffsetX || 0) / 2) / 100;
       const posYPct = (50 + Number(panel.imageOffsetY || 0) / 2) / 100;
-      const dx = px + (pw - drawW) * posXPct;
-      const dy = py + (ph - drawH) * posYPct;
+      const dx = boxX + (boxW - drawW) * posXPct;
+      const dy = boxY + (boxH - drawH) * posYPct;
       ctx.drawImage(img, dx, dy, drawW, drawH);
       ctx.filter = 'none';
 
       if (project.screentone) {
         ctx.fillStyle = 'rgba(24, 24, 27, 0.08)';
         const step = Math.max(4, Math.round(6 * scale));
-        for (let sx = px; sx < px + pw; sx += step) {
-          for (let sy = py; sy < py + ph; sy += step) {
+        for (let sx = boxX; sx < boxX + boxW; sx += step) {
+          for (let sy = boxY; sy < boxY + boxH; sy += step) {
             ctx.fillRect(sx, sy, Math.max(1, scale), Math.max(1, scale));
           }
         }
       }
     }
     ctx.restore();
+  }
 
+  // Phase 3: borders always on top.
+  for (let i = 0; i < panels.length; i += 1) {
+    const panel = panels[i];
+    const px = margin + (panel.x / 100) * contentW;
+    const py = margin + (panel.y / 100) * contentH;
+    const pw = (panel.w / 100) * contentW;
+    const ph = (panel.h / 100) * contentH;
     ctx.save();
     tracePanelShape(ctx, px, py, pw, ph, panel, scale);
     ctx.strokeStyle = '#18181b';

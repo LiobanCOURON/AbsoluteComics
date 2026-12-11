@@ -46,6 +46,34 @@ export function parseEdgeCurves(edgeCurvesJson, vertexCount = 4) {
   return out;
 }
 
+/**
+ * Per-edge deformation style: 'curve' (smooth quadratic arc, default) or
+ * 'peak' (two straight segments meeting at the displaced midpoint — "droit").
+ * Stored as a JSON array parallel to edgeCurves.
+ */
+export function parseEdgeModes(edgeModesJson, vertexCount = 4) {
+  let arr = [];
+  if (Array.isArray(edgeModesJson)) {
+    arr = edgeModesJson;
+  } else if (typeof edgeModesJson === 'string' && edgeModesJson.trim()) {
+    try {
+      const parsed = JSON.parse(edgeModesJson);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = [];
+    }
+  }
+  const out = [];
+  for (let i = 0; i < vertexCount; i += 1) {
+    out.push(arr[i] === 'peak' ? 'peak' : 'curve');
+  }
+  return out;
+}
+
+export function formatEdgeModes(modes = [], vertexCount = 4) {
+  return JSON.stringify(parseEdgeModes(modes, vertexCount));
+}
+
 export function parseCornerRadii(cornerRadiiJson) {
   let arr = [];
   if (Array.isArray(cornerRadiiJson)) {
@@ -164,11 +192,13 @@ export function applyCornerShapeRect(baseRect, cornerRadii) {
  */
 export function buildPanelShapeSvgPathData(panel, width = 100, height = 100) {
   if (panel?.clipPolygon) {
+    const verts = parsePolygonVertices(panel.clipPolygon);
     return buildPanelSvgPathData(
-      parsePolygonVertices(panel.clipPolygon),
-      parseEdgeCurves(panel.edgeCurves, parsePolygonVertices(panel.clipPolygon).length),
+      verts,
+      parseEdgeCurves(panel.edgeCurves, verts.length),
       width,
-      height
+      height,
+      parseEdgeModes(panel.edgeModes, verts.length)
     );
   }
   if (hasCornerRadii(panel)) {
@@ -184,8 +214,57 @@ export function buildPanelShapeSvgPathData(panel, width = 100, height = 100) {
     ],
     curves,
     width,
-    height
+    height,
+    parseEdgeModes(panel?.edgeModes, 4)
   );
+}
+
+/**
+ * Bounding-box overflow of the rendered shape outside the panel rectangle
+ * (0..100 local coords), in percent of the panel size. Outward edge curves
+ * ("excrescences") and peak apexes can push the shape beyond the rect; the
+ * image must paint over that whole extent instead of leaving empty paper.
+ * Corner radii never overflow here: forward radii grow the stored rect.
+ */
+export function computePanelShapeOverflow(panel) {
+  const verts = parsePolygonVertices(panel?.clipPolygon);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const consider = (x, y) => {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+  for (const [vx, vy] of verts) consider(vx, vy);
+  // Curves only affect the path when they win the priority (polygon, or
+  // rect without corner radii) — mirror buildPanelShapeSvgPathData.
+  if (panel?.clipPolygon || !hasCornerRadii(panel)) {
+    const curves = parseEdgeCurves(panel?.edgeCurves, verts.length);
+    for (let i = 0; i < verts.length; i += 1) {
+      if (Math.abs(curves[i]) <= 0.15) continue;
+      const g = computeEdgeGeometry(verts[i], verts[(i + 1) % verts.length], curves[i], 1, 1);
+      consider(g.hx, g.hy);
+    }
+  }
+  const f10 = (v) => Math.floor(v * 10) / 10;
+  const c10 = (v) => Math.ceil(v * 10) / 10;
+  const bMinX = Math.min(0, f10(minX));
+  const bMinY = Math.min(0, f10(minY));
+  const bMaxX = Math.max(100, c10(maxX));
+  const bMaxY = Math.max(100, c10(maxY));
+  return {
+    minX: round1(bMinX),
+    minY: round1(bMinY),
+    maxX: round1(bMaxX),
+    maxY: round1(bMaxY),
+    left: round1(-bMinX) || 0,
+    top: round1(-bMinY) || 0,
+    right: round1(bMaxX - 100) || 0,
+    bottom: round1(bMaxY - 100) || 0,
+  };
 }
 
 /**
@@ -214,11 +293,12 @@ export function computeEdgeGeometry(p0, p1, curveOffset = 0, scaleX = 1, scaleY 
   return { x0, y0, x1, y1, mx, my, hx, hy, cx, cy, nx, ny };
 }
 
-export function buildPanelSvgPathData(vertices, edgeCurves, width = 100, height = 100) {
+export function buildPanelSvgPathData(vertices, edgeCurves, width = 100, height = 100, edgeModes = null) {
   if (!vertices || vertices.length < 3) return '';
   const scaleX = width / 100;
   const scaleY = height / 100;
   const curves = parseEdgeCurves(edgeCurves, vertices.length);
+  const modes = parseEdgeModes(edgeModes, vertices.length);
   const parts = [];
   for (let i = 0; i < vertices.length; i += 1) {
     const p0 = vertices[i];
@@ -228,7 +308,13 @@ export function buildPanelSvgPathData(vertices, edgeCurves, width = 100, height 
       parts.push(`M ${g.x0.toFixed(2)} ${g.y0.toFixed(2)}`);
     }
     if (Math.abs(curves[i]) > 0.15) {
-      parts.push(`Q ${g.cx.toFixed(2)} ${g.cy.toFixed(2)} ${g.x1.toFixed(2)} ${g.y1.toFixed(2)}`);
+      if (modes[i] === 'peak') {
+        // "Droit" : deux segments droits se rejoignent à la pointe déplacée.
+        parts.push(`L ${g.hx.toFixed(2)} ${g.hy.toFixed(2)}`);
+        parts.push(`L ${g.x1.toFixed(2)} ${g.y1.toFixed(2)}`);
+      } else {
+        parts.push(`Q ${g.cx.toFixed(2)} ${g.cy.toFixed(2)} ${g.x1.toFixed(2)} ${g.y1.toFixed(2)}`);
+      }
     } else {
       parts.push(`L ${g.x1.toFixed(2)} ${g.y1.toFixed(2)}`);
     }
@@ -438,7 +524,7 @@ export function computeObliqueSiblingAdaptation(
   oldVertices,
   newVertices,
   newCurves,
-  { fixedGap = true } = {}
+  { fixedGap = true, edgeModes = null } = {}
 ) {
   if (!fixedGap) return [];
   const edited = panels.find((p) => p.id === editedPanelId);
@@ -486,6 +572,8 @@ export function computeObliqueSiblingAdaptation(
     }
 
     // Mirror curve on the opposing diagonal cut edge (longest interior diagonal edge)
+    const sibModes = parseEdgeModes(sib.edgeModes, sibVerts.length);
+    let modeChanged = false;
     if (Array.isArray(newCurves) && newCurves.length >= 3 && sibVerts.length >= 3) {
       const editedDiagIdx = findLongestInteriorEdgeIndex(newVertices);
       const sibDiagIdx = findLongestInteriorEdgeIndex(sibVerts);
@@ -498,6 +586,15 @@ export function computeObliqueSiblingAdaptation(
           sibCurves[sibDiagIdx] = mirrored;
           changed = true;
         }
+        // The shared edge must deform the same way on both sides ("droit" stays "droit").
+        if (edgeModes) {
+          const modes = parseEdgeModes(edgeModes, newVertices.length);
+          if (sibModes[sibDiagIdx] !== modes[editedDiagIdx]) {
+            sibModes[sibDiagIdx] = modes[editedDiagIdx];
+            modeChanged = true;
+            changed = true;
+          }
+        }
       }
     }
 
@@ -507,6 +604,7 @@ export function computeObliqueSiblingAdaptation(
         patch: {
           clipPolygon: formatPolygonVertices(nextSibVerts),
           edgeCurves: JSON.stringify(sibCurves),
+          ...(modeChanged || edgeModes ? { edgeModes: JSON.stringify(sibModes) } : {}),
         },
       });
     }
@@ -662,7 +760,7 @@ export function computeRectShapeSiblingAdaptation(
   editedPanelId,
   newCurves,
   newCornerRadii,
-  { fixedGap = true, maxGap = 6.5 } = {}
+  { fixedGap = true, maxGap = 6.5, edgeModes = null } = {}
 ) {
   if (!fixedGap) return [];
   const edited = panels.find((p) => p.id === editedPanelId);
@@ -671,6 +769,7 @@ export function computeRectShapeSiblingAdaptation(
   const updates = new Map();
   const curves = parseEdgeCurves(newCurves, 4);
   const radii = parseCornerRadii(newCornerRadii);
+  const modes = parseEdgeModes(edgeModes ?? edited.edgeModes, 4);
   const overlap = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1) > 1.5;
   const right = edited.x + edited.w;
   const bottom = edited.y + edited.h;
@@ -680,6 +779,7 @@ export function computeRectShapeSiblingAdaptation(
       updates.set(b.id, {
         id: b.id,
         edgeCurves: parseEdgeCurves(b.edgeCurves, 4),
+        edgeModes: parseEdgeModes(b.edgeModes, 4),
         cornerRadii: parseCornerRadii(b.cornerRadii),
         changed: false,
       });
@@ -696,6 +796,12 @@ export function computeRectShapeSiblingAdaptation(
   const setCorner = (entry, idx, value) => {
     if (Math.abs(entry.cornerRadii[idx] - value) > 0.05) {
       entry.cornerRadii[idx] = round1(value);
+      entry.changed = true;
+    }
+  };
+  const setMode = (entry, idx, value) => {
+    if (entry.edgeModes[idx] !== value) {
+      entry.edgeModes[idx] = value;
       entry.changed = true;
     }
   };
@@ -718,6 +824,7 @@ export function computeRectShapeSiblingAdaptation(
     if (gapRight >= -0.5 && gapRight <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 3, -curves[1]);
+      setMode(entry, 3, modes[1]);
       setCorner(entry, 0, mirrorCorner(radii[1]));
       setCorner(entry, 3, mirrorCorner(radii[2]));
     }
@@ -725,6 +832,7 @@ export function computeRectShapeSiblingAdaptation(
     if (gapLeft >= -0.5 && gapLeft <= maxGap && overlap(edited.y, bottom, b.y, bBottom)) {
       const entry = getCurrent(b);
       setCurve(entry, 1, -curves[3]);
+      setMode(entry, 1, modes[3]);
       setCorner(entry, 1, mirrorCorner(radii[0]));
       setCorner(entry, 2, mirrorCorner(radii[3]));
     }
@@ -732,6 +840,7 @@ export function computeRectShapeSiblingAdaptation(
     if (gapBelow >= -0.5 && gapBelow <= maxGap && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 0, -curves[2]);
+      setMode(entry, 0, modes[2]);
       setCorner(entry, 0, mirrorCorner(radii[3]));
       setCorner(entry, 1, mirrorCorner(radii[2]));
     }
@@ -739,6 +848,7 @@ export function computeRectShapeSiblingAdaptation(
     if (gapAbove >= -0.5 && gapAbove <= maxGap && overlap(edited.x, right, b.x, bRight)) {
       const entry = getCurrent(b);
       setCurve(entry, 2, -curves[0]);
+      setMode(entry, 2, modes[0]);
       setCorner(entry, 3, mirrorCorner(radii[0]));
       setCorner(entry, 2, mirrorCorner(radii[1]));
     }
@@ -750,6 +860,7 @@ export function computeRectShapeSiblingAdaptation(
       id: entry.id,
       patch: {
         edgeCurves: JSON.stringify(entry.edgeCurves),
+        edgeModes: JSON.stringify(entry.edgeModes),
         cornerRadii: formatCornerRadii(entry.cornerRadii),
       },
     }));

@@ -1205,6 +1205,11 @@ button {
   background: var(--select-blue);
 }
 
+.handle-curve.is-peak {
+  background: #f59e0b;
+  border-radius: 2px;
+}
+
 .handle-corner {
   position: absolute;
   width: 13px;

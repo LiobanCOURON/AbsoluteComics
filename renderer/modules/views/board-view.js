@@ -8,16 +8,19 @@ import {
   computeAdjacentPanelsOnResize,
   computeEdgeGeometry,
   computeObliqueSiblingAdaptation,
+  computePanelShapeOverflow,
   computeRectShapeSiblingAdaptation,
   findObliqueEdgeIndex,
   findPanelAtPoint,
   formatCornerRadii,
+  formatEdgeModes,
   formatPolygonVertices,
   getInclinationDeg,
   hasCornerRadii,
   hasNonDefaultShape,
   parseCornerRadii,
   parseEdgeCurves,
+  parseEdgeModes,
   parsePolygonVertices,
   resolveCornerShapeRect,
   setEdgeInclinationDeg,
@@ -346,7 +349,14 @@ export function renderBoardView(container, state, actions) {
   const clipDefsHtml = pagePanels
     .map((p) => {
       const path01 = buildPanelShapeSvgPathData(p, 1, 1);
-      return `<clipPath id="clip-${escapeHtml(p.id)}" clipPathUnits="objectBoundingBox"><path id="clip-path-${escapeHtml(p.id)}" d="${path01}" /></clipPath>`;
+      const ov = computePanelShapeOverflow(p);
+      const hasOverflow = ov.left > 0 || ov.top > 0 || ov.right > 0 || ov.bottom > 0;
+      const rangeX = ov.maxX - ov.minX;
+      const rangeY = ov.maxY - ov.minY;
+      const tf = hasOverflow
+        ? ` transform="translate(${(ov.left / rangeX).toFixed(4)} ${(ov.top / rangeY).toFixed(4)}) scale(${(100 / rangeX).toFixed(4)} ${(100 / rangeY).toFixed(4)})"`
+        : '';
+      return `<clipPath id="clip-${escapeHtml(p.id)}" clipPathUnits="objectBoundingBox"><path id="clip-path-${escapeHtml(p.id)}" d="${path01}"${tf} /></clipPath>`;
     })
     .join('');
 
@@ -375,8 +385,16 @@ export function renderBoardView(container, state, actions) {
 
       const objPos = `${50 + (p.imageOffsetX || 0) / 2}% ${50 + (p.imageOffsetY || 0) / 2}%`;
       const imgStyle = `object-fit:${p.imageFit || 'cover'};object-position:${objPos};transform:scale(${p.imageZoom || 1});`;
+      // Outward curves ("excrescences") extend the shape beyond the panel rect:
+      // the surface (and thus the image) covers the extended box, clipped to
+      // the shape — otherwise the bulge stays empty paper.
+      const shapeOverflow = computePanelShapeOverflow(p);
+      const overflowStyle =
+        shapeOverflow.left > 0 || shapeOverflow.top > 0 || shapeOverflow.right > 0 || shapeOverflow.bottom > 0
+          ? `left:${-shapeOverflow.left}%;top:${-shapeOverflow.top}%;width:${100 + shapeOverflow.left + shapeOverflow.right}%;height:${100 + shapeOverflow.top + shapeOverflow.bottom}%;right:auto;bottom:auto;`
+          : '';
       const surfaceStyle = nonDefault
-        ? `clip-path:url(#clip-${escapeHtml(p.id)});overflow:visible;`
+        ? `${overflowStyle}clip-path:url(#clip-${escapeHtml(p.id)});overflow:visible;`
         : `border:${borderPx}px solid #18181b;border-radius:${p.borderRadius || 2}px;`;
 
       const tagPositionStyle = isBottomRightTriangle
@@ -416,7 +434,8 @@ export function renderBoardView(container, state, actions) {
               const topExpr = isNearFlat
                 ? `calc(${g.hy}% + ${(-g.ny * 9).toFixed(1)}px)`
                 : `${g.hy}%`;
-              return `<div class="handle-curve ${Math.abs(curves[idx]) > 0.2 ? 'is-curved' : ''}" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour incurver ce bord · clic pour arrondir / affûter" aria-label="Courbure bord ${idx + 1}"></div>`;
+              const edgeMode = parseEdgeModes(p.edgeModes, verts.length)[idx];
+              return `<div class="handle-curve ${Math.abs(curves[idx]) > 0.2 ? 'is-curved' : ''} ${edgeMode === 'peak' ? 'is-peak' : ''}" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour déformer ce bord · clic : droit/courbe · double-clic : arrondi ↔ droit (pointe)" aria-label="Bord ${idx + 1} : ${edgeMode === 'peak' ? 'droit en pointe' : 'courbe arrondie'}"></div>`;
             })
             .join('')
         : '';
@@ -440,7 +459,7 @@ export function renderBoardView(container, state, actions) {
         <div
           class="${classes}"
           data-panel-id="${escapeHtml(p.id)}"
-          style="left:${p.x}%;top:${p.y}%;width:${p.w}%;height:${p.h}%;${nonDefault ? 'pointer-events:none;' : ''}${isSelected ? 'z-index:6;' : ''}"
+          style="left:${p.x}%;top:${p.y}%;width:${p.w}%;height:${p.h}%;${nonDefault ? 'pointer-events:none;' : ''}${shapeOverflow.left > 0 || shapeOverflow.top > 0 || shapeOverflow.right > 0 || shapeOverflow.bottom > 0 ? 'z-index:5;' : ''}${isSelected ? 'z-index:6;' : ''}"
         >
           ${
             nonDefault
@@ -1075,7 +1094,8 @@ function updateLiveShapeInDom(
   panel,
   vertices,
   edgeCurves,
-  cornerRadii = panel.cornerRadii
+  cornerRadii = panel.cornerRadii,
+  edgeModes = null
 ) {
   const clipPathEl = container.querySelector(`#clip-path-${panel.id}`);
   const outlinePathEl = container.querySelector(`[data-outline-path="${panel.id}"]`);
@@ -1088,11 +1108,16 @@ function updateLiveShapeInDom(
   const hasRadii = radii.some((r) => Math.abs(r) > 0.2);
   let path01;
   let path100;
+  let activeVerts;
+  let activeCurves;
   if (panel.clipPolygon) {
     const verts = vertices || parsePolygonVertices(panel.clipPolygon);
     const curves = edgeCurves || parseEdgeCurves(panel.edgeCurves, verts.length);
-    path01 = buildPanelSvgPathData(verts, curves, 1, 1);
-    path100 = buildPanelSvgPathData(verts, curves, 100, 100);
+    const modes = parseEdgeModes(edgeModes ?? panel.edgeModes, verts.length);
+    activeVerts = verts;
+    activeCurves = curves;
+    path01 = buildPanelSvgPathData(verts, curves, 1, 1, modes);
+    path100 = buildPanelSvgPathData(verts, curves, 100, 100, modes);
   } else if (hasRadii) {
     path01 = buildRoundedRectPathData(radii, 1, 1);
     path100 = buildRoundedRectPathData(radii, 100, 100);
@@ -1104,8 +1129,11 @@ function updateLiveShapeInDom(
       [0, 100],
     ];
     const curves = edgeCurves || [0, 0, 0, 0];
-    path01 = buildPanelSvgPathData(rect, curves, 1, 1);
-    path100 = buildPanelSvgPathData(rect, curves, 100, 100);
+    const modes = parseEdgeModes(edgeModes ?? panel.edgeModes, 4);
+    activeVerts = rect;
+    activeCurves = curves;
+    path01 = buildPanelSvgPathData(rect, curves, 1, 1, modes);
+    path100 = buildPanelSvgPathData(rect, curves, 100, 100, modes);
   }
 
   if (clipPathEl) clipPathEl.setAttribute('d', path01);
@@ -1115,6 +1143,35 @@ function updateLiveShapeInDom(
   surfaceEl.style.border = 'none';
   surfaceEl.style.borderRadius = '0';
   surfaceEl.style.clipPath = `url(#clip-${panel.id})`;
+
+  // Keep the surface (image) extended over outward bulges while dragging.
+  const synthetic = {
+    ...panel,
+    clipPolygon: panel.clipPolygon ? formatPolygonVertices(activeVerts || parsePolygonVertices(panel.clipPolygon)) : panel.clipPolygon,
+    edgeCurves: JSON.stringify(activeCurves || parseEdgeCurves(panel.edgeCurves, 4)),
+    cornerRadii: formatCornerRadii(radii),
+    edgeModes: edgeModes ?? panel.edgeModes,
+  };
+  const ov = computePanelShapeOverflow(synthetic);
+  const hasOverflow = ov.left > 0 || ov.top > 0 || ov.right > 0 || ov.bottom > 0;
+  if (clipPathEl) {
+    if (hasOverflow) {
+      const rangeX = ov.maxX - ov.minX;
+      const rangeY = ov.maxY - ov.minY;
+      clipPathEl.setAttribute(
+        'transform',
+        `translate(${(ov.left / rangeX).toFixed(4)} ${(ov.top / rangeY).toFixed(4)}) scale(${(100 / rangeX).toFixed(4)} ${(100 / rangeY).toFixed(4)})`
+      );
+    } else {
+      clipPathEl.removeAttribute('transform');
+    }
+  }
+  surfaceEl.style.left = hasOverflow ? `${-ov.left}%` : '';
+  surfaceEl.style.top = hasOverflow ? `${-ov.top}%` : '';
+  surfaceEl.style.width = hasOverflow ? `${100 + ov.left + ov.right}%` : '';
+  surfaceEl.style.height = hasOverflow ? `${100 + ov.top + ov.bottom}%` : '';
+  surfaceEl.style.right = hasOverflow ? 'auto' : '';
+  surfaceEl.style.bottom = hasOverflow ? 'auto' : '';
 }
 
 function mergePanelUpdates(...lists) {
@@ -1156,7 +1213,11 @@ function applyLiveSiblingUpdate(container, pagePanels, update) {
     patch.cornerRadii !== undefined
       ? parseCornerRadii(patch.cornerRadii)
       : parseCornerRadii(panel.cornerRadii);
-  updateLiveShapeInDom(container, panel, verts, curves, radii);
+  const modes =
+    patch.edgeModes !== undefined
+      ? parseEdgeModes(patch.edgeModes, verts.length)
+      : parseEdgeModes(panel.edgeModes, verts.length);
+  updateLiveShapeInDom(container, panel, verts, curves, radii, modes);
 }
 
 function bindBoardEvents(
@@ -1980,6 +2041,8 @@ function bindBoardEvents(
   // Edge Curve Handles (drag mid-edge diamond to curve borders + adapt neighbours).
   // A simple click toggles the edge between straight and curved.
   container.querySelectorAll('[data-curve-panel]').forEach((handle) => {
+    const panelId = handle.dataset.curvePanel;
+    const idx = Number(handle.dataset.curveIdx);
     handle.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
       e.stopPropagation();
@@ -1990,6 +2053,7 @@ function bindBoardEvents(
 
       const verts = parsePolygonVertices(panel.clipPolygon);
       const origCurves = parseEdgeCurves(panel.edgeCurves, verts.length);
+      const origModes = parseEdgeModes(panel.edgeModes, verts.length);
       const origRadii = parseCornerRadii(panel.cornerRadii);
       const p0 = verts[idx];
       const p1 = verts[(idx + 1) % verts.length];
@@ -2022,11 +2086,12 @@ function bindBoardEvents(
           panelId,
           latestCurves,
           origRadii,
-          { fixedGap }
+          { fixedGap, edgeModes: origModes }
         );
         const obliqueSibs = panel.clipPolygon
           ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
               fixedGap,
+              edgeModes: origModes,
             })
           : [];
         for (const u of mergePanelUpdates(rectSibs, obliqueSibs)) {
@@ -2045,11 +2110,12 @@ function bindBoardEvents(
           panelId,
           latestCurves,
           origRadii,
-          { fixedGap }
+          { fixedGap, edgeModes: origModes }
         );
         const obliqueSibs = panel.clipPolygon
           ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
               fixedGap,
+              edgeModes: origModes,
             })
           : [];
         const updates = mergePanelUpdates(
@@ -2058,6 +2124,7 @@ function bindBoardEvents(
               id: panelId,
               patch: {
                 edgeCurves: JSON.stringify(latestCurves),
+                edgeModes: formatEdgeModes(origModes, verts.length),
                 cornerRadii: formatCornerRadii(origRadii),
               },
             },
@@ -2073,6 +2140,56 @@ function bindBoardEvents(
 
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
+    });
+
+    // Double-click: choose between smooth curve ("arrondi") and straight peak
+    // ("droit", two straight segments) for this edge. The shared edge keeps
+    // the same mode on the neighbouring panel.
+    handle.addEventListener('dblclick', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const panel = pagePanels.find((p) => p.id === panelId);
+      if (!panel) return;
+      const vertsNow = parsePolygonVertices(panel.clipPolygon);
+      const modes = parseEdgeModes(panel.edgeModes, vertsNow.length);
+      const curves = parseEdgeCurves(panel.edgeCurves, vertsNow.length);
+      const radii = parseCornerRadii(panel.cornerRadii);
+      modes[idx] = modes[idx] === 'peak' ? 'curve' : 'peak';
+      if (Math.abs(curves[idx]) <= 0.2) curves[idx] = 12;
+      const rectSibs = computeRectShapeSiblingAdaptation(pagePanels, panelId, curves, radii, {
+        fixedGap,
+        edgeModes: modes,
+      });
+      const obliqueSibs = panel.clipPolygon
+        ? computeObliqueSiblingAdaptation(pagePanels, panelId, vertsNow, vertsNow, curves, {
+            fixedGap,
+            edgeModes: modes,
+          })
+        : [];
+      const updates = mergePanelUpdates(
+        [
+          {
+            id: panelId,
+            patch: {
+              edgeCurves: JSON.stringify(curves),
+              edgeModes: formatEdgeModes(modes, vertsNow.length),
+              cornerRadii: formatCornerRadii(radii),
+            },
+          },
+        ],
+        rectSibs,
+        obliqueSibs
+      );
+      await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
+        updates,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+      showToast(
+        modes[idx] === 'peak'
+          ? `Bord ${idx + 1} : droit (pointe en deux segments).`
+          : `Bord ${idx + 1} : courbe arrondie.`,
+        'success'
+      );
     });
   });
 

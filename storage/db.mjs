@@ -5,11 +5,20 @@ import { DatabaseSync } from 'node:sqlite';
 import { getFormatPreset, buildGridPanels } from '../shared/formats.mjs';
 import { computeNewPanelPlacement, fixedGapPctForPage } from '../shared/panel-geometry.mjs';
 import {
+  parsePanelLayers,
+  formatPanelLayers,
+  removeLayerByMediaId,
+} from '../shared/panel-layers.mjs';
+import {
   slugifyProjectName,
   buildRelativeMediaPath,
   parseExtensionFromMimeOrName,
 } from '../shared/media-naming.mjs';
-import { DEFAULT_COMFY_WORKFLOW } from '../shared/comfy-math.mjs';
+import {
+  parseWorkflowDocument,
+  buildWorkflowDocument,
+  detectWorkflowMapping,
+} from '../shared/comfy-workflow.mjs';
 
 const DEFAULT_SETTINGS = {
   llm: {
@@ -23,15 +32,23 @@ const DEFAULT_SETTINGS = {
     baseResolution: 1024,
     negativePrompt:
       'blurry, lowres, speech bubble, text, watermark, signature, extra limbs, deformed anatomy',
-    workflow: DEFAULT_COMFY_WORKFLOW,
+    defaultWorkflowId: 'qwen-21-turbo-gen',
   },
 };
 
-export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
+export function createStorage({
+  rootDir,
+  dataDir,
+  imagesDir,
+  seedDir,
+  workflowsDir,
+  bundledWorkflowsDir,
+} = {}) {
   const baseRoot = rootDir || process.cwd();
   const resolvedDataDir = dataDir || path.join(baseRoot, 'data');
   const resolvedImagesDir = imagesDir || path.join(baseRoot, 'images');
   const resolvedSeedDir = seedDir || path.join(baseRoot, 'seed-assets');
+  const resolvedWorkflowsDir = workflowsDir || path.join(baseRoot, 'workflows');
 
   fs.mkdirSync(resolvedDataDir, { recursive: true });
   fs.mkdirSync(resolvedImagesDir, { recursive: true });
@@ -119,6 +136,29 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       .all(projectId)
       .map(mapPanelRow);
 
+    const mediaAssets = db
+      .prepare(
+        'SELECT * FROM media_assets WHERE project_id = ? ORDER BY page_number ASC, seq_number ASC, created_at DESC'
+      )
+      .all(projectId)
+      .map(mapMediaRow);
+
+    // Resolve each compositing layer's media path (and title) so the renderer
+    // can display layers without extra round-trips.
+    const assetById = new Map(mediaAssets.map((asset) => [asset.id, asset]));
+    for (const panel of panels) {
+      if (panel.imageLayers.length > 0) {
+        panel.imageLayers = panel.imageLayers.map((layer) => {
+          const asset = assetById.get(layer.mediaId);
+          return {
+            ...layer,
+            mediaPath: asset ? asset.relativePath : null,
+            mediaTitle: asset ? asset.title : null,
+          };
+        });
+      }
+    }
+
     const bubbles = db
       .prepare(
         `SELECT b.* FROM bubbles b
@@ -129,13 +169,6 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       )
       .all(projectId)
       .map(mapBubbleRow);
-
-    const mediaAssets = db
-      .prepare(
-        'SELECT * FROM media_assets WHERE project_id = ? ORDER BY page_number ASC, seq_number ASC, created_at DESC'
-      )
-      .all(projectId)
-      .map(mapMediaRow);
 
     const chatMessages = db
       .prepare('SELECT * FROM chat_messages WHERE project_id = ? ORDER BY created_at ASC')
@@ -461,8 +494,8 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
         id, page_id, sort_order, x, y, w, h, clip_polygon, edge_curves, edge_modes, corner_radii,
         border_width, border_radius,
         script_text, image_prompt, negative_prompt, media_id, media_anchor,
-        image_fit, image_zoom, image_offset_x, image_offset_y, seed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        image_fit, image_zoom, image_offset_x, image_offset_y, image_layers, seed
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     rects.forEach((rect, idx) => {
@@ -490,6 +523,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
         prev ? prev.image_zoom : 1,
         prev ? prev.image_offset_x : 0,
         prev ? prev.image_offset_y : 0,
+        prev ? formatPanelLayers(parsePanelLayers(prev.image_layers)) : '[]',
         prev ? prev.seed : null
       );
     });
@@ -540,8 +574,8 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
         id, page_id, sort_order, x, y, w, h, clip_polygon, edge_curves, edge_modes, corner_radii,
         border_width, border_radius,
         script_text, image_prompt, negative_prompt, media_id, media_anchor,
-        image_fit, image_zoom, image_offset_x, image_offset_y, seed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        image_fit, image_zoom, image_offset_x, image_offset_y, image_layers, seed
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       pageId,
@@ -565,6 +599,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       Number(panelData.imageZoom ?? 1),
       Number(panelData.imageOffsetX ?? 0),
       Number(panelData.imageOffsetY ?? 0),
+      formatPanelLayers(panelData.imageLayers),
       panelData.seed ?? null
     );
 
@@ -625,6 +660,11 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       image_zoom: patch.imageZoom !== undefined ? Number(patch.imageZoom) : existing.image_zoom,
       image_offset_x: nextOffsetX,
       image_offset_y: nextOffsetY,
+      // Compositing layers: full-list replacement, validated + clamped.
+      image_layers:
+        patch.imageLayers !== undefined
+          ? formatPanelLayers(patch.imageLayers)
+          : existing.image_layers || '[]',
       seed: patch.seed !== undefined ? patch.seed : existing.seed,
     };
 
@@ -633,7 +673,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
         sort_order = ?, x = ?, y = ?, w = ?, h = ?, clip_polygon = ?, edge_curves = ?, edge_modes = ?, corner_radii = ?,
         border_width = ?, border_radius = ?,
         script_text = ?, image_prompt = ?, negative_prompt = ?, media_id = ?, media_anchor = ?,
-        image_fit = ?, image_zoom = ?, image_offset_x = ?, image_offset_y = ?, seed = ?
+        image_fit = ?, image_zoom = ?, image_offset_x = ?, image_offset_y = ?, image_layers = ?, seed = ?
       WHERE id = ?`
     ).run(
       fields.sort_order,
@@ -656,6 +696,7 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
       fields.image_zoom,
       fields.image_offset_x,
       fields.image_offset_y,
+      fields.image_layers,
       fields.seed,
       panelId
     );
@@ -925,6 +966,23 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
     const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(asset.project_id);
     db.prepare('UPDATE panels SET media_id = NULL WHERE media_id = ?').run(assetId);
     db.prepare('UPDATE projects SET cover_media_id = NULL WHERE cover_media_id = ?').run(assetId);
+
+    // Strip compositing layers referencing the deleted asset. Dangling layers
+    // would render as broken images, so rewrite the JSON of affected panels.
+    const panelsWithLayer = db
+      .prepare('SELECT id, image_layers FROM panels WHERE image_layers LIKE ?')
+      .all(`%${assetId}%`);
+    for (const panelRow of panelsWithLayer) {
+      const layers = parsePanelLayers(panelRow.image_layers);
+      const nextLayers = removeLayerByMediaId(layers, assetId);
+      if (nextLayers.length !== layers.length) {
+        db.prepare('UPDATE panels SET image_layers = ? WHERE id = ?').run(
+          formatPanelLayers(nextLayers),
+          panelRow.id
+        );
+      }
+    }
+
     db.prepare('DELETE FROM media_assets WHERE id = ?').run(assetId);
 
     const candidatePath =
@@ -999,9 +1057,201 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
     return row ? mapMediaRow(row) : null;
   }
 
+  /**
+   * Absolute path of a media file on disk, resolved exactly like
+   * saveMediaAsset/deleteMediaAsset write and remove it (the stored
+   * relative_path is './images/<slug>/<file>' from the app root).
+   */
+  function getMediaAssetPath(assetId) {
+    const asset = getMediaAsset(assetId);
+    if (!asset) return null;
+    const customImagesDir = imagesDir && imagesDir !== path.join(baseRoot, 'images');
+    if (customImagesDir) {
+      const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(asset.projectId);
+      if (project) {
+        return path.join(resolvedImagesDir, project.slug, path.basename(asset.relativePath));
+      }
+    }
+    return path.join(baseRoot, asset.relativePath.replace(/^\.\//, ''));
+  }
+
+  /**
+   * Copies the workflows shipped with the application into the user's
+   * workflows/ folder (missing files only). No-op in dev, where both point
+   * to the same folder.
+   */
+  function syncBundledWorkflows() {
+    if (!bundledWorkflowsDir) return;
+    let bundled = [];
+    try {
+      bundled = fs
+        .readdirSync(bundledWorkflowsDir)
+        .filter((f) => f.toLowerCase().endsWith('.json'));
+    } catch {
+      return;
+    }
+    fs.mkdirSync(resolvedWorkflowsDir, { recursive: true });
+    for (const fileName of bundled) {
+      const source = path.join(bundledWorkflowsDir, fileName);
+      const target = path.join(resolvedWorkflowsDir, fileName);
+      try {
+        if (!fs.existsSync(target) && path.resolve(source) !== path.resolve(target)) {
+          fs.copyFileSync(source, target);
+        }
+      } catch {
+        // A workflow that cannot be copied must not block startup.
+      }
+    }
+  }
+
+  /**
+   * Startup repair of the persisted comfyui settings:
+   * - drops the pre-workflows-library legacy `workflow` graph blob (nothing
+   *   reads it anymore; generation now always resolves a workflows/ file);
+   * - replaces a defaultWorkflowId that no longer matches any file in
+   *   workflows/ (deleted or renamed workflow) with the same default the
+   *   generator resolves at runtime — the first workflow without LoadImage
+   *   slots, else the first available.
+   */
+  function healComfyDefaultWorkflow() {
+    let current;
+    try {
+      current = getSettings();
+    } catch {
+      return;
+    }
+    const comfy = { ...(current?.comfyui || {}) };
+    const wantedId = comfy.defaultWorkflowId;
+    let changed = false;
+    if ('workflow' in comfy) {
+      delete comfy.workflow;
+      changed = true;
+    }
+    if (wantedId && !getWorkflow(wantedId)) {
+      const available = listWorkflows().filter((w) => !w.error);
+      const pick = available.find((w) => w.loadImageCount === 0) || available[0];
+      if (pick && pick.id !== wantedId) {
+        comfy.defaultWorkflowId = pick.id;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    try {
+      // Écriture directe : saveSettings fusionne par spread et ne peut pas
+      // supprimer la clé legacy `workflow` du réglage persisté.
+      db.prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES ('comfyui', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      ).run(JSON.stringify(comfy), nowIso());
+    } catch {
+      // A failed heal must not block startup; the runtime fallback in
+      // ai-connectors resolves the workflow per generation anyway.
+    }
+  }
+
+  // ---- Bibliothèque de workflows ComfyUI (dossier workflows/, partagée) ----
+
+  function sanitizeWorkflowId(id) {
+    const clean = String(id || '')
+      .trim()
+      .replace(/\.json$/i, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return clean || null;
+  }
+
+  function workflowFilePath(id) {
+    const clean = sanitizeWorkflowId(id);
+    if (!clean) throw new Error('Identifiant de workflow invalide.');
+    return path.join(resolvedWorkflowsDir, `${clean}.json`);
+  }
+
+  function readWorkflowFile(fileName) {
+    const raw = fs.readFileSync(path.join(resolvedWorkflowsDir, fileName), 'utf8');
+    let json;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      throw new Error(`JSON invalide dans workflows/${fileName}.`);
+    }
+    const fallbackName = fileName.replace(/\.json$/i, '');
+    const doc = parseWorkflowDocument(json, fallbackName);
+    const detected = detectWorkflowMapping(doc.workflow);
+    return {
+      id: fallbackName,
+      name: doc.name,
+      description: doc.description,
+      workflow: doc.workflow,
+      mapping: doc.mapping,
+      detectedMapping: detected,
+      nodeCount: Object.keys(doc.workflow).length,
+      updatedAt: fs.statSync(path.join(resolvedWorkflowsDir, fileName)).mtime.toISOString(),
+    };
+  }
+
+  function listWorkflows() {
+    fs.mkdirSync(resolvedWorkflowsDir, { recursive: true });
+    const out = [];
+    for (const fileName of fs.readdirSync(resolvedWorkflowsDir)) {
+      if (!fileName.toLowerCase().endsWith('.json')) continue;
+      try {
+        const wf = readWorkflowFile(fileName);
+        out.push({
+          id: wf.id,
+          name: wf.name,
+          description: wf.description,
+          nodeCount: wf.nodeCount,
+          hasLoadImage: Boolean(wf.detectedMapping.loadImage),
+          loadImageCount: Array.isArray(wf.detectedMapping.loadImages)
+            ? wf.detectedMapping.loadImages.length
+            : wf.detectedMapping.loadImage
+            ? 1
+            : 0,
+          updatedAt: wf.updatedAt,
+        });
+      } catch (err) {
+        out.push({ id: fileName.replace(/\.json$/i, ''), error: err.message });
+      }
+    }
+    out.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    return out;
+  }
+
+  function getWorkflow(id) {
+    fs.mkdirSync(resolvedWorkflowsDir, { recursive: true });
+    try {
+      return readWorkflowFile(`${sanitizeWorkflowId(id)}.json`);
+    } catch {
+      return null;
+    }
+  }
+
+  function saveWorkflow(id, { name, description, workflow, mapping } = {}) {
+    if (!workflow || typeof workflow !== 'object') {
+      throw new Error('Le workflow (graphe API ComfyUI) est requis.');
+    }
+    fs.mkdirSync(resolvedWorkflowsDir, { recursive: true });
+    const doc = buildWorkflowDocument({ name, description, workflow, mapping });
+    const file = workflowFilePath(id);
+    fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+    return getWorkflow(path.basename(file, '.json'));
+  }
+
+  function deleteWorkflow(id) {
+    const file = workflowFilePath(id);
+    if (!fs.existsSync(file)) return { deleted: false };
+    fs.rmSync(file, { force: true });
+    return { deleted: true };
+  }
+
+  syncBundledWorkflows();
+  healComfyDefaultWorkflow();
+
   return {
     dbPath,
     imagesDir: resolvedImagesDir,
+    workflowsDir: resolvedWorkflowsDir,
     listProjects,
     getProjectWorkspace,
     createProject,
@@ -1024,7 +1274,12 @@ export function createStorage({ rootDir, dataDir, imagesDir, seedDir } = {}) {
     deleteBubble,
     saveMediaAsset,
     getMediaAsset,
+    getMediaAssetPath,
     deleteMediaAsset,
+    listWorkflows,
+    getWorkflow,
+    saveWorkflow,
+    deleteWorkflow,
     addChatMessage,
     clearChatMessages,
     getSettings,
@@ -1112,6 +1367,7 @@ function initSchema(db) {
       image_zoom REAL NOT NULL DEFAULT 1,
       image_offset_x REAL NOT NULL DEFAULT 0,
       image_offset_y REAL NOT NULL DEFAULT 0,
+      image_layers TEXT NOT NULL DEFAULT '[]',
       seed INTEGER
     );
 
@@ -1159,6 +1415,7 @@ function initSchema(db) {
     'ALTER TABLE panels ADD COLUMN edge_modes TEXT',
     'ALTER TABLE panels ADD COLUMN corner_radii TEXT',
     "ALTER TABLE panels ADD COLUMN media_anchor TEXT NOT NULL DEFAULT 'free'",
+    'ALTER TABLE panels ADD COLUMN image_layers TEXT NOT NULL DEFAULT \'[]\'',
     'ALTER TABLE bubbles ADD COLUMN position_locked INTEGER NOT NULL DEFAULT 0',
     "ALTER TABLE bubbles ADD COLUMN tail_style TEXT NOT NULL DEFAULT 'straight'",
     'ALTER TABLE chat_messages ADD COLUMN context_media_id TEXT',
@@ -1626,6 +1883,7 @@ function mapPanelRow(row) {
     imageZoom: row.image_zoom,
     imageOffsetX: row.image_offset_x,
     imageOffsetY: row.image_offset_y,
+    imageLayers: parsePanelLayers(row.image_layers),
     seed: row.seed,
   };
 }

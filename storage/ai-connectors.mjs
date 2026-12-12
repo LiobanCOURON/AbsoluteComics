@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { computePanelComfyDimensions, injectComfyWorkflow } from '../shared/comfy-math.mjs';
 import {
-  computePanelComfyDimensions,
-  injectComfyWorkflow,
-  DEFAULT_COMFY_WORKFLOW,
-} from '../shared/comfy-math.mjs';
+  detectWorkflowMapping,
+  mergeWorkflowMapping,
+  applyWorkflowMapping,
+} from '../shared/comfy-workflow.mjs';
 import { getFormatPreset } from '../shared/formats.mjs';
 
 function cleanBaseUrl(url) {
@@ -159,10 +162,65 @@ export async function testComfyConnection(comfyConfig) {
   }
 }
 
+/**
+ * Uploads a project media asset as a ComfyUI input image (img2img reference).
+ * Returns the server-side file name to set on the LoadImage node.
+ */
+async function uploadComfyInputImage(endpoint, storage, asset) {
+  const filePath = storage.getMediaAssetPath(asset.id);
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error(`Fichier média introuvable sur le disque : ${asset.relativePath}`);
+  }
+  const buffer = await fs.promises.readFile(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const mimeType =
+    ext === '.jpg' || ext === '.jpeg'
+      ? 'image/jpeg'
+      : ext === '.webp'
+      ? 'image/webp'
+      : 'image/png';
+
+  const form = new FormData();
+  form.append('image', new Blob([buffer], { type: mimeType }), path.basename(filePath));
+  form.append('overwrite', 'true');
+  form.append('type', 'input');
+
+  let res;
+  try {
+    res = await fetch(`${endpoint}/upload/image`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (err) {
+    throw new Error(`Envoi de l’image de référence impossible (${err.message}).`);
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Échec /upload/image (${res.status}) : ${errText.slice(0, 200)}`);
+  }
+  const json = await res.json();
+  if (!json?.name) {
+    throw new Error('ComfyUI n’a pas retourné le nom du fichier téléversé.');
+  }
+  return json.name;
+}
+
 export async function generatePanelImageWithComfy(
   storage,
   comfyConfig,
-  { projectId, pageId, panelId, prompt, negativePrompt, seed, baseResolution }
+  {
+    projectId,
+    pageId,
+    panelId,
+    prompt,
+    negativePrompt,
+    seed,
+    baseResolution,
+    workflowId,
+    referenceMediaId,
+    referenceMediaIds,
+  }
 ) {
   const endpoint = cleanBaseUrl(comfyConfig?.endpoint);
   if (!endpoint) {
@@ -176,29 +234,99 @@ export async function generatePanelImageWithComfy(
   const panel = workspace.panels.find((p) => p.id === panelId);
   if (!page || !panel) throw new Error('Planche ou case introuvable.');
 
+  // Resolve the workflow — always from the shared workflows/ folder:
+  // explicit choice → settings default → first workflow of the folder without
+  // reference slots (generation-style) → first available. No hidden fallback
+  // to any built-in workflow.
+  let workflowDef = null;
+  if (workflowId) {
+    workflowDef = storage.getWorkflow(workflowId);
+    if (!workflowDef) {
+      throw new Error(`Workflow « ${workflowId} » introuvable dans le dossier workflows/.`);
+    }
+  } else {
+    const wantedId = comfyConfig?.defaultWorkflowId;
+    if (wantedId) workflowDef = storage.getWorkflow(wantedId);
+    if (!workflowDef) {
+      const available = storage.listWorkflows().filter((w) => !w.error);
+      const pick = available.find((w) => w.loadImageCount === 0) || available[0];
+      if (pick) workflowDef = storage.getWorkflow(pick.id);
+    }
+  }
+  if (!workflowDef) {
+    throw new Error(
+      'Aucun workflow disponible : ajoutez des fichiers JSON (format API ComfyUI) dans le dossier workflows/.'
+    );
+  }
+  const workflowTemplate = workflowDef.workflow;
+
+  const detected = detectWorkflowMapping(workflowTemplate);
+  const mapping = mergeWorkflowMapping(detected, workflowDef?.mapping);
+
   const dims = computePanelComfyDimensions(
     panel,
     page,
     Number(baseResolution || comfyConfig?.baseResolution || 1024)
   );
 
-  const workflowTemplate =
-    comfyConfig?.workflow && typeof comfyConfig.workflow === 'object'
-      ? comfyConfig.workflow
-      : DEFAULT_COMFY_WORKFLOW;
-
   const finalSeed =
     seed !== undefined && seed !== null && String(seed).trim() !== ''
       ? Number(seed)
       : Math.floor(Math.random() * 2147483647);
 
-  const workflow = injectComfyWorkflow(workflowTemplate, {
+  // img2img: upload the reference media(s) as ComfyUI input images. A
+  // workflow with N LoadImage nodes expects exactly N references, in the
+  // detected order (images.image_1, image_2, …).
+  const requestedRefs = (Array.isArray(referenceMediaIds) ? referenceMediaIds : [referenceMediaId])
+    .filter((id) => id !== undefined && id !== null && String(id).trim() !== '');
+  let referenceImageNames = [];
+  if (requestedRefs.length > 0) {
+    const refSlots = Array.isArray(mapping.loadImages) && mapping.loadImages.length
+      ? mapping.loadImages
+      : mapping.loadImage
+      ? [mapping.loadImage]
+      : [];
+    if (refSlots.length === 0) {
+      throw new Error(
+        'Ce workflow n’a pas de nœud LoadImage : impossible d’envoyer des images de référence.'
+      );
+    }
+    if (requestedRefs.length !== refSlots.length) {
+      throw new Error(
+        `Ce workflow attend ${refSlots.length} image${refSlots.length > 1 ? 's' : ''} de référence (${requestedRefs.length} fournie${requestedRefs.length > 1 ? 's' : ''}).`
+      );
+    }
+    for (const refId of requestedRefs) {
+      const refAsset = storage.getMediaAsset(refId);
+      if (!refAsset) throw new Error('Média de référence introuvable.');
+      referenceImageNames.push(await uploadComfyInputImage(endpoint, storage, refAsset));
+    }
+  }
+
+  // 1) Legacy %token% substitution (hand-authored templates), then
+  // 2) mapping patch (auto-detected + overrides), which wins where both apply.
+  let workflow = injectComfyWorkflow(workflowTemplate, {
     prompt: String(prompt || panel.imagePrompt || panel.scriptText || 'comic book panel'),
     negative: String(negativePrompt || panel.negativePrompt || comfyConfig?.negativePrompt || ''),
     width: dims.width,
     height: dims.height,
     seed: finalSeed,
   });
+  workflow = applyWorkflowMapping(workflow, mapping, {
+    prompt: String(prompt || panel.imagePrompt || panel.scriptText || 'comic book panel'),
+    negative: String(negativePrompt || panel.negativePrompt || comfyConfig?.negativePrompt || ''),
+    width: dims.width,
+    height: dims.height,
+    seed: finalSeed,
+    image: referenceImageNames[0] || null,
+    images: referenceImageNames,
+  });
+
+  if (!mapping.output) {
+    throw new Error(
+      'Ce workflow n’a aucun nœud SaveImage/PreviewImage : impossible de récupérer l’image générée.'
+    );
+  }
 
   const clientId = crypto.randomUUID();
   let queueRes;
@@ -215,7 +343,18 @@ export async function generatePanelImageWithComfy(
 
   if (!queueRes.ok) {
     const errText = await queueRes.text().catch(() => '');
-    throw new Error(`Erreur ComfyUI /prompt (${queueRes.status}) : ${errText.slice(0, 200)}`);
+    let payload = null;
+    try {
+      payload = JSON.parse(errText);
+    } catch {
+      // Non-JSON error body: keep the raw text below.
+    }
+    if (queueRes.status === 400 && payload?.node_errors) {
+      throw new Error(
+        `ComfyUI a refusé le workflow : ${formatPromptValidationError(payload, workflow)}`
+      );
+    }
+    throw new Error(`Erreur ComfyUI /prompt (${queueRes.status}) : ${errText.slice(0, 400)}`);
   }
 
   const queueJson = await queueRes.json();
@@ -290,6 +429,35 @@ export async function generatePanelImageWithComfy(
     panel: updatedPanel,
     dimensions: dims,
   };
+}
+
+/**
+ * Turns ComfyUI's /prompt 400 node_errors into a readable French message:
+ * « <message global> · nœud 4 (CheckpointLoaderSimple) : exception_during_inner_evaluate — <détail> ».
+ * Node ids are resolved against the submitted workflow to name the class.
+ */
+export function formatPromptValidationError(payload, workflow) {
+  const parts = [];
+  const generic = payload?.error?.message || payload?.error?.type;
+  if (generic) parts.push(String(generic));
+  const nodeErrors = payload?.node_errors || {};
+  for (const [nodeId, nodeError] of Object.entries(nodeErrors).slice(0, 4)) {
+    const classType = workflow?.[nodeId]?.class_type || workflow?.[String(nodeId)]?.class_type;
+    const label = classType ? `nœud ${nodeId} (${classType})` : `nœud ${nodeId}`;
+    const errors = Array.isArray(nodeError?.errors) ? nodeError.errors : [];
+    const detail = errors
+      .map((e) =>
+        [e?.type, e?.message, e?.details, e?.exception_message]
+          .filter(Boolean)
+          .map(String)
+          .join(' — ')
+      )
+      .filter(Boolean)
+      .join(' | ');
+    parts.push(`${label} : ${detail || 'erreur de validation'}`);
+  }
+  const message = parts.join(' · ');
+  return message.length > 900 ? `${message.slice(0, 900)}…` : message;
 }
 
 function extractJsonBlock(text) {

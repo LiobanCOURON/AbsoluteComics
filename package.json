@@ -25,6 +25,7 @@
       "shared/**/*",
       "storage/**/*",
       "seed-assets/**/*",
+      "workflows/**/*",
       "package.json"
     ],
     "directories": {

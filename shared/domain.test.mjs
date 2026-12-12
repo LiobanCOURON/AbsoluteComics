@@ -19,6 +19,12 @@ import {
 } from './comfy-math.mjs';
 import { buildPdfFromJpegPages } from './pdf-builder.mjs';
 import {
+  MAX_PANEL_LAYERS,
+  formatPanelLayers,
+  parsePanelLayers,
+  sanitizePanelLayers,
+} from './panel-layers.mjs';
+import {
   applyCornerShapeRect,
   buildPanelShapeSvgPathData,
   buildPanelSvgPathData,
@@ -641,9 +647,9 @@ test('computeRectShapeSiblingAdaptation deforms an oblique sibling like a diagon
 test('excroissance en pointe : les deux cases du dessous suivent la case déformée', () => {
   // Géométrie réelle de la planche : case 4 (rect) avec une pointe bas dont
   // l'apex tombe DANS l'envergure de la case 5 ; la case 6 est entièrement à
-  // droite de l'apex. Les bords suivent le profil traduit : plats sur leur
-  // propre ligne hors de l'envergure de la corde source, puis pentes exactement
-  // parallèles aux diagonales de la pointe (trait rouge de la planche).
+  // droite de l'apex. Les bords suivent le profil décalé le long de la normale
+  // locale : plats hors de l'envergure de la corde source, puis pentes
+  // parallèles aux diagonales de la pointe, à l'écart perpendiculaire exact.
   const panels = [
     { id: 'src', x: 15.6, y: 38.1, w: 51.5, h: 31.1 },
     { id: 'left', x: 0, y: 70.7, w: 49.3, h: 29.3, cornerRadii: '[0,0,12,0]' },
@@ -659,14 +665,24 @@ test('excroissance en pointe : les deux cases du dessous suivent la case déform
   // Case 5 : hexagone — plat depuis le coin TL jusqu'à l'entrée de la corde
   // source (x page 15,6 → 31,6 local), pente parallèle jusqu'à l'apex, remontée
   // parallèle jusqu'au coin TR déplacé.
-  assert.equal(left.patch.clipPolygon, '0 0, 31.6 0, 83.9 18.5, 100 12.8, 100 100, 0 100');
+  assert.equal(left.patch.clipPolygon, '0 0, 31.3 0, 83.9 18.6, 100 12.9, 100 100, 0 100');
   assert.equal(JSON.parse(left.patch.edgeCurves).every((c) => c === 0), true);
   assert.equal(JSON.parse(left.patch.cornerRadii)[4], 12); // l'arrondi BR est conservé
   // Case 6 : pentagone — pente parallèle depuis son coin TL déplacé jusqu'à la
-  // fin de la corde source (x page 67,1 → 33,1 local), puis plat jusqu'au coin TR.
-  assert.equal(right.patch.clipPolygon, '0 11.7, 33.1 0, 100 0, 100 100, 0 100');
+  // fin de la corde source (x page 67,3 → 33,5 local), puis plat jusqu'au coin TR.
+  assert.equal(right.patch.clipPolygon, '0 11.6, 33.5 0, 100 0, 100 100, 0 100');
+  // Gouttière perpendiculaire constante le long du flanc droit : le profil
+  // suit la vraie normale locale (une translation verticale la pinçait).
+  const fp = [50.8, 70.7 + (11.6 / 100) * 29.3];
+  const fq = [50.8 + (33.5 / 100) * 49.2, 70.7];
+  const srcCorner = [15.6 + 51.5, 38.1 + 31.1];
+  const flankGap =
+    Math.abs(
+      (fq[0] - fp[0]) * (srcCorner[1] - fp[1]) - (fq[1] - fp[1]) * (srcCorner[0] - fp[0])
+    ) / Math.hypot(fq[0] - fp[0], fq[1] - fp[1]);
+  assert.ok(Math.abs(flankGap - 1.5) < 0.03, `gouttière perpendiculaire: ${flankGap}`);
   const gapAtApex =
-    70.7 + (18.5 / 100) * 29.3 - (38.1 + 31.1 + 13.1 * ((51.5 + 31.1) / 200));
+    70.7 + (18.6 / 100) * 29.3 - (38.1 + 31.1 + 13.1 * ((51.5 + 31.1) / 200));
   assert.ok(Math.abs(gapAtApex - 1.5) < 0.15, `gouttière constante à l'apex: ${gapAtApex}`);
 });
 
@@ -717,7 +733,7 @@ test('deux excroissances sur un même côté : la conversion se compose au lieu 
   // src ne retire que sa propre contribution.
   const panels = [
     { id: 'src', x: 65, y: 37.5, w: 35, h: 22.3, edgeCurves: '[0,0,20,25]', edgeModes: '["curve","curve","peak","curve"]', cornerRadii: '[0,12,12,0]' },
-    { id: 'v', x: 12.4, y: 46.3, w: 51.1, h: 31.1, edgeCurves: '[0,-0.2,-3.7,0,25,0]', edgeModes: '["curve","curve","curve","curve","peak","curve"]', cornerRadii: '[0,0,0,0,0,0]', clipPolygon: '0 0, 86.6 0, 86 7.6, 100 43.4, 100 100, 0 100' },
+    { id: 'v', x: 12.4, y: 46.3, w: 51.1, h: 31.1, edgeCurves: '[0,-0.2,-4.4,0,25,0]', edgeModes: '["curve","curve","curve","curve","peak","curve"]', cornerRadii: '[0,0,0,0,0,0]', clipPolygon: '0 0, 86.5 0, 86 7.6, 100 45.8, 100 100, 0 100' },
     { id: 'b', x: 50.8, y: 78.9, w: 49.2, h: 21.1, edgeCurves: '[0,0,0,0,0]', edgeModes: '["curve","curve","curve","curve","curve"]', cornerRadii: '[0,0,0,0,0]', clipPolygon: '0 24.2, 25.8 0, 100 0, 100 100, 0 100' },
   ];
   const opts = { fixedGap: true, edgeModes: ['curve', 'curve', 'peak', 'curve'], prevCurves: [0, 0, 20, 25] };
@@ -781,9 +797,9 @@ test('déplacement de la case déformée : les conversions suivent la nouvelle p
   const left = updates.find((u) => u.id === 'left');
   const right = updates.find((u) => u.id === 'right');
   assert.ok(left && right, 'les deux cases suivent le déplacement');
-  assert.equal(left.patch.clipPolygon, '0 0, 40.6 0, 92.8 18.5, 100 15.9, 100 100, 0 100');
+  assert.equal(left.patch.clipPolygon, '0 0, 40.7 0, 92.8 18.4, 100 15.9, 100 100, 0 100');
   assert.equal(JSON.parse(left.patch.cornerRadii)[4], 12);
-  assert.equal(right.patch.clipPolygon, '0 14.8, 42.1 0, 100 0, 100 100, 0 100');
+  assert.equal(right.patch.clipPolygon, '0 14.8, 41.9 0, 100 0, 100 100, 0 100');
 });
 
 test('computeOrphanedConversionRestores rend son rectangle à la conversion orpheline', () => {
@@ -819,10 +835,11 @@ test('computeOrphanedConversionRestores rend son rectangle à la conversion orph
   assert.equal(kept.length, 0);
 });
 
-test('excroissance courbe sur case plus large : bosse traduite puis plat', () => {
+test('excroissance courbe sur case plus large : bosse décalée puis plat', () => {
   // Source plus étroite que la voisine : la bosse parabolique ne couvre que
   // l'envergure de la corde source ; le reste du bord reste plat. Chaque
-  // demi-arc est exactement une Bézier quadratique (sag = depth × (b−a)²).
+  // demi-arc est une Bézier quadratique ajustée pour garder l'écart
+  // perpendiculaire (y compris aux épaules de la bosse).
   const panels = [
     { id: 'src', x: 0, y: 0, w: 40, h: 20 },
     { id: 'b', x: 0, y: 22, w: 60, h: 60 },
@@ -832,9 +849,14 @@ test('excroissance courbe sur case plus large : bosse traduite puis plat', () =>
   });
   const b = updates.find((u) => u.id === 'b');
   assert.ok(b);
-  assert.equal(b.patch.clipPolygon, '0 0, 33.3 6, 66.7 0, 100 0, 100 100, 0 100');
-  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [-1.5, -1.5, 0, 0, 0, 0]);
+  assert.equal(b.patch.clipPolygon, '0 0, 33.3 6, 67.3 0, 100 0, 100 100, 0 100');
+  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [-2.2, -1.5, 0, 0, 0, 0]);
   assert.equal(JSON.parse(b.patch.edgeModes).every((m) => m === 'curve'), true);
+  // L'apex de la bosse est décalé de l'écart réel entre les deux cordes (2) :
+  // la case n'est ni trop peu ni trop déformée.
+  const srcApexY = 20 + 12 * ((40 + 20) / 200);
+  const offsetApexY = 22 + (6 / 100) * 60;
+  assert.ok(Math.abs(offsetApexY - srcApexY - 2) < 0.05, `bosse: ${offsetApexY - srcApexY}`);
 });
 
 test('aplatissement de la pointe : les cases converties redeviennent des rectangles', () => {
@@ -925,8 +947,8 @@ test('excroissance courbe vers la case du dessus : chaîne inversée et signes e
   });
   const b = updates.find((u) => u.id === 'b');
   assert.ok(b);
-  assert.equal(b.patch.clipPolygon, '0 0, 100 0, 100 100, 66.7 100, 33.3 81.6, 0 100');
-  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [0, 0, 0, -2.2, -2.2, 0]);
+  assert.equal(b.patch.clipPolygon, '0 0, 100 0, 100 100, 67.4 100, 33.3 81.6, 0 100');
+  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [0, 0, 0, -2.2, -3.4, 0]);
 });
 
 test('computeRectShapeSiblingAdaptation mirrors curves at equal pixel depth across sizes', () => {
@@ -973,4 +995,34 @@ test('computeRectShapeSiblingAdaptation keeps sibling edge curves on corner-only
   assert.equal(JSON.parse(b.patch.edgeCurves)[3], 8); // la courbe collée de b est préservée
   assert.equal(JSON.parse(b.patch.edgeModes)[3], 'peak');
   assert.equal(b.patch.cornerRadii, '[8,0,0,0]'); // le coin avant de a coupe toujours b
+});
+
+test('panel layers: sanitize drops invalid entries, clamps zoom/offset, dedupes ids, caps count', () => {
+  const layers = sanitizePanelLayers([
+    { mediaId: 'med_a', zoom: 0.05, offsetX: -999 }, // zoom clamped to min, offset to -260
+    { mediaId: '', zoom: 2 }, // no media: dropped
+    'not-an-object', // dropped
+    { mediaId: 'med_b', fit: 'weird' }, // fit falls back to contain
+    { id: 'lyr_dup', mediaId: 'med_c' },
+    { id: 'lyr_dup', mediaId: 'med_d' }, // duplicate id: dropped
+  ]);
+  assert.equal(layers.length, 3);
+  assert.equal(layers[0].zoom, 0.15);
+  assert.equal(layers[0].offsetX, -260);
+  assert.equal(layers[0].fit, 'contain');
+  assert.ok(layers[0].id);
+  assert.equal(layers[2].mediaId, 'med_c');
+  assert.notEqual(layers[1].id, layers[2].id);
+
+  const capped = sanitizePanelLayers(
+    Array.from({ length: MAX_PANEL_LAYERS + 5 }, (_, i) => ({ mediaId: `med_${i}` }))
+  );
+  assert.equal(capped.length, MAX_PANEL_LAYERS);
+
+  // Round-trip through the DB JSON format.
+  const json = formatPanelLayers(layers);
+  assert.deepEqual(parsePanelLayers(json).map((l) => l.mediaId), ['med_a', 'med_b', 'med_c']);
+  assert.deepEqual(parsePanelLayers('not json'), []);
+  assert.deepEqual(parsePanelLayers(null), []);
+  assert.deepEqual(sanitizePanelLayers(undefined), []);
 });

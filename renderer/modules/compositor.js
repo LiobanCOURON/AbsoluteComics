@@ -243,7 +243,16 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
   ctx.fillRect(0, 0, width, height);
 
   const loadedImages = await Promise.all(
-    panels.map((p) => loadImage(resolveMediaUrl(p.mediaPath)))
+    panels.map(async (p) => {
+      // Draw list per panel: base image first, then compositing layers in
+      // stacking order (array order, bottom → top).
+      const baseImg = await loadImage(resolveMediaUrl(p.mediaPath));
+      const layers = Array.isArray(p.imageLayers) ? p.imageLayers : [];
+      const layerImgs = await Promise.all(
+        layers.map((layer) => loadImage(layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : ''))
+      );
+      return { baseImg, layerImgs };
+    })
   );
 
   // Phase 1: paper backgrounds for every panel.
@@ -262,10 +271,45 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
   }
 
   // Phase 2: images — drawn after every background so an outward bulge
-  // ("excroissance") paints its artwork over the neighbour's paper.
+  // ("excroissance") paints its artwork over the neighbour's paper. Compositing
+  // layers stack over the base image; transparent PNGs keep their alpha.
+  const drawImageWithModel = (img, box, model) => {
+    const { fit, zoom, offsetX, offsetY } = model;
+    const [boxX, boxY, boxW, boxH] = box;
+    const imgRatio = img.width / img.height;
+    const boxRatio = boxW / boxH;
+    let drawW;
+    let drawH;
+    if (fit === 'contain') {
+      if (imgRatio > boxRatio) {
+        drawW = boxW * zoom;
+        drawH = drawW / imgRatio;
+      } else {
+        drawH = boxH * zoom;
+        drawW = drawH * imgRatio;
+      }
+    } else {
+      if (imgRatio > boxRatio) {
+        drawH = boxH * zoom;
+        drawW = drawH * imgRatio;
+      } else {
+        drawW = boxW * zoom;
+        drawH = drawW / imgRatio;
+      }
+    }
+    // Même formule qu'object-position en CSS (50 % + offset/2) : le rendu exporté
+    // suit le déplacement de l'atelier, y compris les sorties partielles hors cadre
+    // (l'image est rognée par le clip de la case, le fond reste visible).
+    const posXPct = (50 + Number(offsetX || 0) / 2) / 100;
+    const posYPct = (50 + Number(offsetY || 0) / 2) / 100;
+    const dx = boxX + (boxW - drawW) * posXPct;
+    const dy = boxY + (boxH - drawH) * posYPct;
+    ctx.drawImage(img, dx, dy, drawW, drawH);
+  };
+
   for (let i = 0; i < panels.length; i += 1) {
     const panel = panels[i];
-    const img = loadedImages[i];
+    const { baseImg, layerImgs } = loadedImages[i];
     const px = margin + (panel.x / 100) * contentW;
     const py = margin + (panel.y / 100) * contentH;
     const pw = (panel.w / 100) * contentW;
@@ -275,11 +319,10 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
     tracePanelShape(ctx, px, py, pw, ph, panel, scale);
     ctx.clip();
 
-    if (img) {
+    if (baseImg || layerImgs.some(Boolean)) {
       if (project.grayscale) {
         ctx.filter = 'grayscale(100%) contrast(1.12)';
       }
-      const zoom = Number(panel.imageZoom || 1);
       // The image covers the shape's full extent (incl. outward bulges),
       // then the panel clip crops it — same extended box as the board.
       const ov = computePanelShapeOverflow(panel);
@@ -287,35 +330,27 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
       const boxY = py - (ov.top / 100) * ph;
       const boxW = pw * (1 + (ov.left + ov.right) / 100);
       const boxH = ph * (1 + (ov.top + ov.bottom) / 100);
-      const imgRatio = img.width / img.height;
-      const boxRatio = boxW / boxH;
-      let drawW;
-      let drawH;
-      if (panel.imageFit === 'contain') {
-        if (imgRatio > boxRatio) {
-          drawW = boxW * zoom;
-          drawH = drawW / imgRatio;
-        } else {
-          drawH = boxH * zoom;
-          drawW = drawH * imgRatio;
-        }
-      } else {
-        if (imgRatio > boxRatio) {
-          drawH = boxH * zoom;
-          drawW = drawH * imgRatio;
-        } else {
-          drawW = boxW * zoom;
-          drawH = drawW / imgRatio;
-        }
+      const box = [boxX, boxY, boxW, boxH];
+
+      if (baseImg) {
+        drawImageWithModel(baseImg, box, {
+          fit: panel.imageFit === 'contain' ? 'contain' : 'cover',
+          zoom: Number(panel.imageZoom || 1),
+          offsetX: panel.imageOffsetX,
+          offsetY: panel.imageOffsetY,
+        });
       }
-      // Même formule qu'object-position en CSS (50 % + offset/2) : le rendu exporté
-      // suit le déplacement de l'atelier, y compris les sorties partielles hors cadre
-      // (l'image est rognée par le clip de la case, le fond reste visible).
-      const posXPct = (50 + Number(panel.imageOffsetX || 0) / 2) / 100;
-      const posYPct = (50 + Number(panel.imageOffsetY || 0) / 2) / 100;
-      const dx = boxX + (boxW - drawW) * posXPct;
-      const dy = boxY + (boxH - drawH) * posYPct;
-      ctx.drawImage(img, dx, dy, drawW, drawH);
+      const layers = Array.isArray(panel.imageLayers) ? panel.imageLayers : [];
+      layers.forEach((layer, layerIdx) => {
+        const img = layerImgs[layerIdx];
+        if (!img) return;
+        drawImageWithModel(img, box, {
+          fit: layer.fit === 'cover' ? 'cover' : 'contain',
+          zoom: Number(layer.zoom ?? 1),
+          offsetX: layer.offsetX,
+          offsetY: layer.offsetY,
+        });
+      });
       ctx.filter = 'none';
 
       if (project.screentone) {

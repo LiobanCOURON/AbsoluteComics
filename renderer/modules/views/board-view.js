@@ -1,5 +1,6 @@
 import { getFormatPreset } from '/shared/formats.mjs';
 import { computePanelComfyDimensions } from '/shared/comfy-math.mjs';
+import { MAX_PANEL_LAYERS, LAYER_ZOOM_MIN, LAYER_ZOOM_MAX } from '/shared/panel-layers.mjs';
 import {
   applyCornerShapeRect,
   buildPanelShapeSvgPathData,
@@ -262,6 +263,13 @@ function renderBubblePaletteIcons() {
     .join('');
 }
 
+// Verrou du chat pendant une génération ComfyUI lancée depuis le chat :
+// variable module (et non state) pour survivre aux re-rendus complets du
+// renderer — le dock de chat réaffiche l'état « Génération en cours… » et
+// laisse le compositeur désactivé tant que la génération tourne.
+let chatComfyBusy = false;
+let chatComfyBusyPrompt = '';
+
 export function renderBoardView(container, state, actions) {
   closeContextMenu();
 
@@ -280,6 +288,7 @@ export function renderBoardView(container, state, actions) {
 
   const selectedPanel = pagePanels.find((p) => p.id === state.selectedPanelId) || null;
   const selectedBubble = pageBubbles.find((b) => b.id === state.selectedBubbleId) || null;
+  const selectedLayerId = state.selectedLayerId || null;
   const docks = state.docks || { media: true, bubbles: true, chat: true };
   const mediaTab = state.mediaTab || 'all';
   const rightTab = state.rightTab || 'chat';
@@ -332,7 +341,7 @@ export function renderBoardView(container, state, actions) {
             class="media-dock-card"
             draggable="true"
             data-media-card="${escapeHtml(m.id)}"
-            title="Glisser vers une case, cliquer pour assigner, ou clic droit pour éditer avec IA"
+            title="Glisser vers une case, cliquer pour l'assigner en image de fond, ou clic droit pour composer/éditer avec IA"
           >
             <div class="media-dock-thumb">
               <img src="${escapeHtml(resolveMediaUrl(m.relativePath))}" alt="${escapeHtml(m.title)}" />
@@ -458,6 +467,22 @@ export function renderBoardView(container, state, actions) {
           ? `<span class="panel-lock-tag">${p.mediaAnchor === 'center' ? 'Média centré' : 'Média fixé'}</span>`
           : '';
 
+      // Compositing layers ("couches") stacked over the base image. Array
+      // order = stacking order (bottom → top). Each layer reuses the base
+      // image model: object-position (50% + offset/2) + transform scale, so
+      // dragging/scaling in the atelier matches the exported page exactly.
+      // Transparent PNGs keep their alpha over the panel paper.
+      const panelLayers = Array.isArray(p.imageLayers) ? p.imageLayers : [];
+      const layersHtml = panelLayers
+        .map((layer, layerIdx) => {
+          const layerUrl = layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : '';
+          if (!layerUrl) return '';
+          const layerObjPos = `${50 + (layer.offsetX || 0) / 2}% ${50 + (layer.offsetY || 0) / 2}%`;
+          const isLayerSelected = selectedLayerId === layer.id;
+          return `<img class="board-panel-layer ${isLayerSelected ? 'is-selected' : ''}" data-panel-layer="${escapeHtml(p.id)}" data-layer-id="${escapeHtml(layer.id)}" src="${escapeHtml(layerUrl)}" alt="" draggable="false" style="object-fit:${layer.fit || 'contain'};object-position:${layerObjPos};transform:scale(${layer.zoom ?? 1});z-index:${10 + layerIdx};" />`;
+        })
+        .join('');
+
       return `
         <div
           class="${classes}"
@@ -486,11 +511,14 @@ export function renderBoardView(container, state, actions) {
             ${
               imgUrl
                 ? `<img class="board-panel-media" src="${escapeHtml(imgUrl)}" alt="Case ${p.sortOrder}" style="${imgStyle}" />`
+                : panelLayers.length > 0
+                ? ''
                 : `<div class="board-panel-empty" style="${emptyAlignStyle}">
                     <strong>Case ${p.sortOrder}</strong>
                     <span>${escapeHtml(p.scriptText ? p.scriptText.slice(0, 62) : 'Glisser un média ou clic droit')}</span>
                    </div>`
             }
+            ${layersHtml}
             ${anchorLabel}
           </div>
           <svg class="board-panel-outline-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" ${nonDefault ? '' : 'hidden'}>
@@ -781,6 +809,23 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
           <div>Assistant de prompting IA : rédigez ou affinez vos prompts visuels et descriptions (le placement reste entièrement manuel).</div>
          </div>`;
 
+  // Pendant une génération : bulle d'attente en fin de fil + compositeur
+  // verrouillé (le prompt en cours reste visible dans la zone de saisie).
+  const pendingHtml = chatComfyBusy
+    ? `<div class="chat-msg-assistant chat-msg-pending" data-testid="chat-generation-pending">
+        <div class="chat-pending-line">
+          <span class="chat-pending-spinner" aria-hidden="true"></span>
+          <span>Génération en cours…</span>
+        </div>
+       </div>`
+    : '';
+  const busyAttr = chatComfyBusy ? 'disabled' : '';
+  const textareaValue = chatComfyBusy
+    ? chatComfyBusyPrompt
+    : targetPanel?.imagePrompt
+    ? targetPanel.imagePrompt
+    : '';
+
   return `
     <div class="chat-subheader">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -790,13 +835,14 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
       <span style="flex:1;">Chat de Co-Création IA</span>
       ${
         messages.length > 0
-          ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-chat-clear" style="padding:2px 6px;min-height:24px;font-size:11px;">Effacer</button>`
+          ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-chat-clear" style="padding:2px 6px;min-height:24px;font-size:11px;" ${busyAttr}>Effacer</button>`
           : ''
       }
     </div>
 
     <div class="chat-feed" id="chat-feed">
       ${feedHtml}
+      ${pendingHtml}
     </div>
 
     <div class="chat-composer">
@@ -824,11 +870,96 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
         rows="2"
         placeholder="Décrire votre idée ou demander une variante de prompt…"
         aria-label="Décrire votre idée pour l'assistant IA"
-      >${targetPanel?.imagePrompt ? escapeHtml(targetPanel.imagePrompt) : ''}</textarea>
+        ${busyAttr}
+      >${escapeHtml(textareaValue)}</textarea>
       <div style="display:flex;gap:8px;">
-        <button type="button" class="btn btn-sm" id="btn-chat-llm" style="flex:1;">Prompt LLM</button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-chat-comfy" style="flex:1;">Générer Case</button>
+        <button type="button" class="btn btn-sm" id="btn-chat-llm" style="flex:1;" ${busyAttr}>Prompt LLM</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-chat-comfy" style="flex:1;" ${busyAttr}>${chatComfyBusy ? 'Génération…' : 'Générer Case'}</button>
       </div>
+    </div>
+  `;
+}
+
+/** Collision-safe layer id (Date alone can repeat within the same millisecond). */
+function makeLayerId(index = 0) {
+  return `lyr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}_${index}`;
+}
+
+/**
+ * Inspector section for the panel's compositing layers: add from library or
+ * by importing a file (transparent PNG kept intact), then per-layer scale
+ * (reduce AND enlarge), fit, stacking order and removal. The selected layer
+ * can also be dragged directly on the board in Déplacer mode.
+ */
+function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId) {
+  const layers = Array.isArray(selectedPanel.imageLayers) ? selectedPanel.imageLayers : [];
+  const selectedLayer = layers.find((l) => l.id === selectedLayerId) || null;
+  const assetOptions = ws.mediaAssets
+    .map(
+      (m) =>
+        `<option value="${escapeHtml(m.id)}">${escapeHtml(m.title || m.relativePath.split('/').pop())}</option>`
+    )
+    .join('');
+
+  const rowsHtml = layers
+    .map((layer, idx) => {
+      const title = layer.mediaTitle || (layer.mediaPath || '').split('/').pop() || layer.mediaId;
+      const isSel = selectedLayerId === layer.id;
+      return `<div class="layer-row ${isSel ? 'is-selected' : ''}" data-layer-row="${escapeHtml(layer.id)}" role="button" tabindex="0" title="Cliquer pour régler cette couche">
+        <span class="layer-row-order tabular">${idx + 1}</span>
+        <span class="layer-row-title">${escapeHtml(title)}</span>
+        <span class="layer-row-zoom tabular">${layer.zoom ?? 1}×</span>
+      </div>`;
+    })
+    .join('');
+
+  const editorHtml = selectedLayer
+    ? `
+      <div class="layer-editor">
+        <div class="grid-2">
+          <div class="field">
+            <label for="pnl-layer-zoom">Échelle couche (<span class="tabular">${selectedLayer.zoom ?? 1}×</span>)</label>
+            <input id="pnl-layer-zoom" type="range" min="${LAYER_ZOOM_MIN}" max="${LAYER_ZOOM_MAX}" step="0.05" value="${selectedLayer.zoom ?? 1}" />
+          </div>
+          <div class="field">
+            <label for="pnl-layer-fit">Ajustement</label>
+            <select id="pnl-layer-fit" class="select">
+              <option value="contain" ${selectedLayer.fit !== 'cover' ? 'selected' : ''}>Entier (Contain)</option>
+              <option value="cover" ${selectedLayer.fit === 'cover' ? 'selected' : ''}>Remplir (Cover)</option>
+            </select>
+          </div>
+        </div>
+        <div class="layer-editor-actions">
+          <button type="button" class="btn btn-sm" data-layer-move="up" ${layers.length < 2 ? 'disabled' : ''} title="Passer au-dessus">Monter</button>
+          <button type="button" class="btn btn-sm" data-layer-move="down" ${layers.length < 2 ? 'disabled' : ''} title="Passer en dessous">Descendre</button>
+          <button type="button" class="btn btn-danger btn-sm" data-layer-delete style="margin-left:auto;">Retirer</button>
+        </div>
+        <div class="meta-line">Déplacez la couche à la souris en mode Déplacer. PNG transparent pris en charge.</div>
+      </div>`
+    : '';
+
+  return `
+    <div class="inspector-group">
+      <h4 style="margin:0;font-size:13px;">Couches composées (${layers.length})</h4>
+      ${
+        layers.length === 0
+          ? '<div class="meta-line">Superposez des images sur la case (personnage PNG transparent, décor, objet…).</div>'
+          : ''
+      }
+      <div class="field">
+        <label for="pnl-layer-select">Ajouter depuis la bibliothèque</label>
+        <select id="pnl-layer-select" class="select">
+          <option value="">Choisir un média…</option>
+          ${assetOptions}
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" class="btn btn-sm" id="btn-layer-add" style="flex:1;">Superposer dans la case</button>
+        <label class="btn btn-sm" for="pnl-layer-upload" style="margin:0;" title="Importer une image et la poser en couche">Importer</label>
+        <input id="pnl-layer-upload" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+      </div>
+      ${editorHtml}
+      ${rowsHtml}
     </div>
   `;
 }
@@ -890,6 +1021,26 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
           <label for="pnl-prompt">Prompt visuel ComfyUI</label>
           <textarea id="pnl-prompt" class="textarea" rows="3" placeholder="Ex. Franco-Belgian comic panel of…">${escapeHtml(selectedPanel.imagePrompt)}</textarea>
         </div>
+        <div class="field">
+          <label for="pnl-workflow">Workflow ComfyUI</label>
+          <select id="pnl-workflow" class="select">
+            <option value="">Défaut des réglages</option>
+          </select>
+        </div>
+        <div id="pnl-refs-box" hidden>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input type="checkbox" id="pnl-img2img" ${selectedPanel.mediaId ? '' : 'disabled'} />
+            <span id="pnl-ref1-label">Référence 1 : image actuelle de la case</span>
+          </label>
+          <div class="field" id="pnl-ref2-box" hidden>
+            <label for="pnl-ref2">Référence 2 (bibliothèque)</label>
+            <select id="pnl-ref2" class="select"></select>
+          </div>
+          <div class="field" id="pnl-ref3-box" hidden>
+            <label for="pnl-ref3">Référence 3 (bibliothèque)</label>
+            <select id="pnl-ref3" class="select"></select>
+          </div>
+        </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn btn-sm" id="btn-pnl-llm-prompt">Prompt LLM</button>
           <button type="button" class="btn btn-primary btn-sm" id="btn-pnl-comfy-gen">Générer via ComfyUI</button>
@@ -927,11 +1078,13 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
             </select>
           </div>
           <div class="field">
-            <label for="pnl-zoom">Zoom (<span class="tabular">${selectedPanel.imageZoom}×</span>)</label>
-            <input id="pnl-zoom" type="range" min="1" max="2.2" step="0.05" value="${selectedPanel.imageZoom}" />
+            <label for="pnl-zoom">Échelle (<span class="tabular">${selectedPanel.imageZoom}×</span>)</label>
+            <input id="pnl-zoom" type="range" min="${LAYER_ZOOM_MIN}" max="${LAYER_ZOOM_MAX}" step="0.05" value="${selectedPanel.imageZoom}" />
           </div>
         </div>
       </div>
+
+      ${renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId)}
 
       <div class="inspector-group">
         <button type="button" class="btn btn-danger btn-sm" id="btn-delete-panel">Supprimer cette case</button>
@@ -1389,9 +1542,63 @@ function bindBoardEvents(
     }
   });
 
+  // Media deletion used by both the card context menu and the Suppr shortcut:
+  // the backend detaches panels/cover then removes the file from disk.
+  const deleteMediaAssetById = async (assetId) => {
+    try {
+      await apiRequest('DELETE', `/api/media/${encodeURIComponent(assetId)}`);
+      showToast('Média supprimé.', 'success');
+      await actions.refreshWorkspace(activePage?.id);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  // Adds a library media as a new compositing layer on an existing panel and
+  // selects it. Used by drag & drop (on an already composed panel) and by the
+  // media context menu, so stacking works without going through the inspector.
+  const addMediaLayerToPanel = async (panel, mediaId) => {
+    if (!panel) return null;
+    const layers = (panel.imageLayers || []).map((layer) => ({ ...layer }));
+    if (layers.length >= MAX_PANEL_LAYERS) {
+      showToast(`Limite de ${MAX_PANEL_LAYERS} couches atteinte pour cette case.`);
+      return null;
+    }
+    const newLayer = {
+      id: makeLayerId(layers.length),
+      mediaId,
+      fit: 'contain',
+      zoom: 1,
+      offsetX: 0,
+      offsetY: 0,
+    };
+    try {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panel.id)}`, {
+        imageLayers: [...layers, newLayer],
+      });
+      // selectPanel clears any previous layer selection: set it afterwards.
+      actions.selectPanel(panel.id, false);
+      state.selectedLayerId = newLayer.id;
+      await actions.refreshWorkspace(activePage?.id);
+      return newLayer;
+    } catch (err) {
+      showToast(err.message, 'error');
+      return null;
+    }
+  };
+
   container.querySelectorAll('[data-media-card]').forEach((card) => {
     const mediaId = card.dataset.mediaCard;
     const asset = ws.mediaAssets.find((m) => m.id === mediaId);
+    // Suppr on a focused card (Tab navigation) deletes the asset. Enter is
+    // left alone: it activates the button, whose main action is to assign
+    // the media to a panel.
+    card.addEventListener('keydown', (e) => {
+      if (e.key !== 'Delete') return;
+      e.preventDefault();
+      e.stopPropagation();
+      deleteMediaAssetById(mediaId);
+    });
     card.addEventListener('dragstart', (e) => {
       e.dataTransfer?.setData('application/x-ac-media', mediaId);
     });
@@ -1432,6 +1639,26 @@ function bindBoardEvents(
             showToast(`Visuel posé sur la case ${target.sortOrder}.`, 'success');
           },
         },
+        {
+          label: 'Superposer dans la case active (couche)',
+          onSelect: async () => {
+            const target = selectedPanel || pagePanels.find((p) => !p.mediaId) || pagePanels[0];
+            if (!target) {
+              showToast('Ajoutez d’abord une case sur la planche.');
+              return;
+            }
+            const layer = await addMediaLayerToPanel(target, mediaId);
+            if (layer) {
+              showToast(`Couche superposée sur la case ${target.sortOrder}.`, 'success');
+            }
+          },
+        },
+        { separator: true },
+        {
+          label: 'Supprimer le média',
+          danger: true,
+          onSelect: () => deleteMediaAssetById(mediaId),
+        },
       ]);
     });
   });
@@ -1456,6 +1683,24 @@ function bindBoardEvents(
       if (!mediaId) return;
       e.preventDefault();
       e.stopPropagation();
+      const panel = pagePanels.find((p) => p.id === panelId);
+      if (!panel) return;
+      // A case already holding artwork composes: dropping another image stacks
+      // it as a layer instead of replacing what is there. Shift/Alt force the
+      // layer behaviour even on an empty panel.
+      const hasArtwork =
+        Boolean(panel.mediaId) || (Array.isArray(panel.imageLayers) && panel.imageLayers.length > 0);
+      if (hasArtwork || e.shiftKey || e.altKey) {
+        try {
+          const layer = await addMediaLayerToPanel(panel, mediaId);
+          if (layer) {
+            showToast(`Couche ajoutée à la case ${panel.sortOrder}.`, 'success');
+          }
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+        return;
+      }
       try {
         await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, { mediaId });
         actions.selectPanel(panelId, false);
@@ -1465,6 +1710,56 @@ function bindBoardEvents(
         showToast(err.message, 'error');
       }
     });
+
+    // Wheel over a case scales what is under the cursor in Déplacer mode:
+    // the hovered layer, else the base image. Down reduces, up enlarges.
+    let wheelTimer = null;
+    surface.addEventListener(
+      'wheel',
+      (e) => {
+        if (boardMode !== 'move') return;
+        const panel = pagePanels.find((p) => p.id === panelId);
+        if (!panel) return;
+        const layerEl = e.target instanceof Element ? e.target.closest('[data-layer-id]') : null;
+        const layerId =
+          layerEl && layerEl.dataset.panelLayer === panelId ? layerEl.dataset.layerId : null;
+        const layer = layerId ? (panel.imageLayers || []).find((l) => l.id === layerId) : null;
+        const imgEl = layerEl || surface.querySelector('.board-panel-media');
+        if (!layer && !panel.mediaId) return;
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.0015);
+        const clamp = (value) =>
+          Math.round(Math.min(LAYER_ZOOM_MAX, Math.max(LAYER_ZOOM_MIN, value)) * 100) / 100;
+        if (layer) {
+          const nextZoom = clamp(Number(layer.zoom ?? 1) * factor);
+          layer.zoom = nextZoom;
+          if (layerEl) layerEl.style.transform = `scale(${nextZoom})`;
+          actions.selectLayer(layerId, false);
+        } else {
+          const nextZoom = clamp(Number(panel.imageZoom ?? 1) * factor);
+          panel.imageZoom = nextZoom;
+          if (imgEl) imgEl.style.transform = `scale(${nextZoom})`;
+        }
+        clearTimeout(wheelTimer);
+        wheelTimer = setTimeout(async () => {
+          try {
+            if (layer) {
+              await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+                imageLayers: (panel.imageLayers || []).map((l) => ({ ...l })),
+              });
+            } else {
+              await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+                imageZoom: Number(panel.imageZoom ?? 1),
+              });
+            }
+            await actions.refreshWorkspace(activePage?.id);
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        }, 350);
+      },
+      { passive: false }
+    );
 
     surface.addEventListener('contextmenu', (e) => {
       e.preventDefault();
@@ -1786,6 +2081,60 @@ function bindBoardEvents(
       const selectionChanged = selectedPanel?.id !== panelId;
 
       if (boardMode === 'move') {
+        // A compositing layer was grabbed: drag the layer (its own offsets),
+        // leaving the base image in place. Layers work even without a base image.
+        const layerEl = e.target instanceof Element ? e.target.closest('[data-layer-id]') : null;
+        if (layerEl && layerEl.dataset.panelLayer === panelId) {
+          const layerId = layerEl.dataset.layerId;
+          const layer = (panel.imageLayers || []).find((l) => l.id === layerId);
+          if (!layer) return;
+          actions.selectPanel(panelId, false);
+          actions.selectLayer(layerId, false);
+
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const origLayerOffX = layer.offsetX || 0;
+          const origLayerOffY = layer.offsetY || 0;
+          let latestLayerOffX = origLayerOffX;
+          let latestLayerOffY = origLayerOffY;
+          let layerMoved = false;
+
+          const onLayerMove = (me) => {
+            const panelPxW = Math.max(24, (panel.w / 100) * contentW);
+            const panelPxH = Math.max(24, (panel.h / 100) * contentH);
+            const dxPct = ((me.clientX - startX) / panelPxW) * 140;
+            const dyPct = ((me.clientY - startY) / panelPxH) * 140;
+            if (Math.abs(me.clientX - startX) > 3 || Math.abs(me.clientY - startY) > 3) layerMoved = true;
+            latestLayerOffX = Math.max(-260, Math.min(260, Math.round((origLayerOffX - dxPct) * 10) / 10));
+            latestLayerOffY = Math.max(-260, Math.min(260, Math.round((origLayerOffY - dyPct) * 10) / 10));
+            layerEl.style.objectPosition = `${50 + latestLayerOffX / 2}% ${50 + latestLayerOffY / 2}%`;
+          };
+
+          const onLayerUp = async () => {
+            window.removeEventListener('mousemove', onLayerMove);
+            window.removeEventListener('mouseup', onLayerUp);
+            if (layerMoved) {
+              const nextLayers = (panel.imageLayers || []).map((l) =>
+                l.id === layerId ? { ...l, offsetX: latestLayerOffX, offsetY: latestLayerOffY } : l
+              );
+              try {
+                await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+                  imageLayers: nextLayers,
+                });
+                await actions.refreshWorkspace(activePage?.id);
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            } else {
+              actions.selectLayer(layerId);
+            }
+          };
+
+          window.addEventListener('mousemove', onLayerMove);
+          window.addEventListener('mouseup', onLayerUp);
+          return;
+        }
+
         if (!panel.mediaId) {
           const startX = e.clientX;
           const startY = e.clientY;
@@ -2669,6 +3018,7 @@ function bindBoardEvents(
   });
 
   container.querySelector('#btn-chat-llm')?.addEventListener('click', async () => {
+    if (chatComfyBusy) return;
     const inputEl = container.querySelector('#chat-prompt-input');
     const idea = inputEl?.value.trim() || '';
     if (!idea) {
@@ -2713,6 +3063,7 @@ function bindBoardEvents(
   });
 
   container.querySelector('#btn-chat-comfy')?.addEventListener('click', async () => {
+    if (chatComfyBusy) return;
     const inputEl = container.querySelector('#chat-prompt-input');
     const target = selectedPanel || pagePanels[0] || null;
     const prompt = inputEl?.value.trim() || target?.imagePrompt?.trim() || '';
@@ -2731,6 +3082,12 @@ function bindBoardEvents(
       panelId: target.id,
       contextMediaId: state.chatContextMediaId || null,
     });
+
+    // Verrouille le chat et affiche « Génération en cours… » pendant tout
+    // l'appel ComfyUI (le re-rendu réaffiche l'état via chatComfyBusy).
+    chatComfyBusy = true;
+    chatComfyBusyPrompt = prompt;
+    await actions.refreshWorkspace(activePage.id);
 
     try {
       const res = await apiRequest('POST', '/api/ai/comfy/generate', {
@@ -2753,13 +3110,21 @@ function bindBoardEvents(
       });
       showToast('Case générée via ComfyUI.', 'success');
     } catch (err) {
+      // Un échec réseau (« inaccessible ») vient du port/endpoint ; une erreur
+      // de validation ComfyUI signifie au contraire que le serveur a répondu.
+      const isOffline = /inaccessible|ENOTFOUND|ECONNREFUSED|timeout/i.test(err.message);
       await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
         role: 'assistant',
-        text: `ComfyUI local hors ligne (${err.message}). Vérifiez le port dans « Générateur ».`,
+        text: isOffline
+          ? `ComfyUI local hors ligne (${err.message}). Vérifiez le port dans « Générateur ».`
+          : `Génération refusée : ${err.message}`,
         panelId: target.id,
       });
+    } finally {
+      chatComfyBusy = false;
+      chatComfyBusyPrompt = '';
+      await actions.refreshWorkspace(activePage.id);
     }
-    await actions.refreshWorkspace(activePage.id);
   });
 
   // Inspector bindings
@@ -2918,6 +3283,131 @@ function bindBoardEvents(
       await actions.refreshWorkspace(activePage?.id);
     });
 
+    // ---- Compositing layers ("couches") ----
+    const patchSelectedPanelLayers = async (nextLayers, { selectLayerId = null } = {}) => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        imageLayers: nextLayers,
+      });
+      if (selectLayerId) {
+        state.selectedLayerId = selectLayerId;
+      }
+      await actions.refreshWorkspace(activePage?.id);
+    };
+
+    const currentLayers = () => (selectedPanel.imageLayers || []).map((l) => ({ ...l }));
+
+    container.querySelector('#btn-layer-add')?.addEventListener('click', async () => {
+      const selectEl = container.querySelector('#pnl-layer-select');
+      const mediaId = selectEl?.value;
+      if (!mediaId) {
+        showToast('Choisissez d’abord un média dans la bibliothèque.');
+        return;
+      }
+      const layers = currentLayers();
+      const newLayer = {
+        id: makeLayerId(layers.length),
+        mediaId,
+        fit: 'contain',
+        zoom: 1,
+        offsetX: 0,
+        offsetY: 0,
+      };
+      await patchSelectedPanelLayers([...layers, newLayer], { selectLayerId: newLayer.id });
+      showToast('Couche superposée dans la case.', 'success');
+    });
+
+    container.querySelector('#pnl-layer-upload')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file || !activePage) return;
+      try {
+        const dataBase64 = await readFileAsBase64(file);
+        const res = await apiRequest(
+          'POST',
+          `/api/projects/${encodeURIComponent(ws.project.id)}/media`,
+          {
+            pageNumber: activePage.pageNumber,
+            category: 'panel',
+            title: file.name.replace(/\.[^.]+$/, ''),
+            fileName: file.name,
+            mimeType: file.type,
+            dataBase64,
+          }
+        );
+        const layers = currentLayers();
+        const newLayer = {
+          id: makeLayerId(layers.length),
+          mediaId: res.asset.id,
+          fit: 'contain',
+          zoom: 1,
+          offsetX: 0,
+          offsetY: 0,
+        };
+        await patchSelectedPanelLayers([...layers, newLayer], { selectLayerId: newLayer.id });
+        showToast(`Couche importée (${res.asset.relativePath}).`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
+    container.querySelectorAll('[data-layer-row]').forEach((row) => {
+      row.addEventListener('click', () => actions.selectLayer(row.dataset.layerRow));
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          actions.selectLayer(row.dataset.layerRow);
+        }
+      });
+    });
+
+    container.querySelector('#pnl-layer-zoom')?.addEventListener('input', (e) => {
+      // Live preview on the board; persisted on 'change'.
+      const layerId = state.selectedLayerId;
+      if (!layerId) return;
+      const imgEl = container.querySelector(`[data-layer-id="${CSS.escape(layerId)}"]`);
+      if (imgEl) imgEl.style.transform = `scale(${Number(e.target.value)})`;
+    });
+
+    container.querySelector('#pnl-layer-zoom')?.addEventListener('change', async (e) => {
+      const layerId = state.selectedLayerId;
+      if (!layerId) return;
+      const nextLayers = currentLayers().map((l) =>
+        l.id === layerId ? { ...l, zoom: Number(e.target.value) } : l
+      );
+      await patchSelectedPanelLayers(nextLayers);
+    });
+
+    container.querySelector('#pnl-layer-fit')?.addEventListener('change', async (e) => {
+      const layerId = state.selectedLayerId;
+      if (!layerId) return;
+      const nextLayers = currentLayers().map((l) =>
+        l.id === layerId ? { ...l, fit: e.target.value } : l
+      );
+      await patchSelectedPanelLayers(nextLayers);
+    });
+
+    container.querySelectorAll('[data-layer-move]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const layerId = state.selectedLayerId;
+        if (!layerId) return;
+        const layers = currentLayers();
+        const idx = layers.findIndex((l) => l.id === layerId);
+        if (idx < 0) return;
+        const target = btn.dataset.layerMove === 'up' ? idx + 1 : idx - 1;
+        if (target < 0 || target >= layers.length) return;
+        [layers[idx], layers[target]] = [layers[target], layers[idx]];
+        await patchSelectedPanelLayers(layers);
+      });
+    });
+
+    container.querySelector('[data-layer-delete]')?.addEventListener('click', async () => {
+      const layerId = state.selectedLayerId;
+      if (!layerId) return;
+      const nextLayers = currentLayers().filter((l) => l.id !== layerId);
+      state.selectedLayerId = null;
+      await patchSelectedPanelLayers(nextLayers);
+      showToast('Couche retirée de la case.');
+    });
+
     container.querySelector('#pnl-upload-file')?.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       if (!file || !activePage) return;
@@ -2970,6 +3460,69 @@ function bindBoardEvents(
       }
     });
 
+    // Populate the workflow picker from the shared workflows/ library, with
+    // the settings default preselected, and sync the img2img reference slots
+    // (a workflow with N LoadImage nodes expects N references).
+    let workflowMetaById = {};
+    const syncRefSlots = () => {
+      const selectedId = container.querySelector('#pnl-workflow')?.value || '';
+      const meta = workflowMetaById[selectedId];
+      const refCount = meta?.loadImageCount || 0;
+      const refsBox = container.querySelector('#pnl-refs-box');
+      if (refsBox) refsBox.hidden = refCount === 0;
+      const chk = container.querySelector('#pnl-img2img');
+      if (chk) {
+        chk.disabled = refCount === 0 || !selectedPanel.mediaId;
+        if (chk.disabled) chk.checked = false;
+      }
+      const label = container.querySelector('#pnl-ref1-label');
+      if (label) {
+        label.textContent =
+          refCount > 1 ? 'Référence 1 : image actuelle de la case' : 'Référence : image actuelle de la case';
+      }
+      const box2 = container.querySelector('#pnl-ref2-box');
+      if (box2) box2.hidden = refCount < 2;
+      const box3 = container.querySelector('#pnl-ref3-box');
+      if (box3) box3.hidden = refCount < 3;
+    };
+
+    (async () => {
+      const select = container.querySelector('#pnl-workflow');
+      if (!select) return;
+      try {
+        const [wfRes, settingsRes] = await Promise.all([
+          apiRequest('GET', '/api/workflows'),
+          apiRequest('GET', '/api/settings').catch(() => ({ settings: null })),
+        ]);
+        const workflows = (wfRes.workflows || []).filter((w) => !w.error);
+        workflowMetaById = Object.fromEntries(workflows.map((w) => [w.id, w]));
+        const options = workflows
+          .map(
+            (w) =>
+              `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)}${w.hasLoadImage ? ` · ${w.loadImageCount} réf.` : ''}</option>`
+          )
+          .join('');
+        select.insertAdjacentHTML('beforeend', options);
+        select.value = settingsRes.settings?.comfyui?.defaultWorkflowId || '';
+        if (!select.value) select.selectedIndex = 0;
+
+        const mediaOptions = ws.mediaAssets
+          .map(
+            (m) =>
+              `<option value="${escapeHtml(m.id)}">${escapeHtml(m.title || m.relativePath.split('/').pop())}</option>`
+          )
+          .join('');
+        for (const slot of ['#pnl-ref2', '#pnl-ref3']) {
+          const el = container.querySelector(slot);
+          if (el) el.innerHTML = `<option value="">Aucune…</option>${mediaOptions}`;
+        }
+      } catch {
+        // Keep the single "Défaut des réglages" option on failure.
+      }
+      select.addEventListener('change', syncRefSlots);
+      syncRefSlots();
+    })();
+
     container.querySelector('#btn-pnl-comfy-gen')?.addEventListener('click', async () => {
       const status = container.querySelector('#pnl-ai-status');
       const prompt = container.querySelector('#pnl-prompt').value.trim();
@@ -2977,15 +3530,41 @@ function bindBoardEvents(
         showToast('Renseignez un prompt visuel avant de lancer ComfyUI.', 'error');
         return;
       }
+      const selectedWfId = container.querySelector('#pnl-workflow')?.value || '';
+      const refCount = workflowMetaById[selectedWfId]?.loadImageCount || 0;
+      let referenceMediaIds = [];
+      if (refCount > 0) {
+        if (container.querySelector('#pnl-img2img')?.checked && selectedPanel.mediaId) {
+          referenceMediaIds.push(selectedPanel.mediaId);
+        }
+        const extraRefs = [
+          container.querySelector('#pnl-ref2')?.value,
+          container.querySelector('#pnl-ref3')?.value,
+        ];
+        for (const id of extraRefs.slice(0, refCount - 1)) {
+          if (id) referenceMediaIds.push(id);
+        }
+        if (referenceMediaIds.length !== refCount) {
+          showToast(
+            `Ce workflow attend ${refCount} image${refCount > 1 ? 's' : ''} de référence (${referenceMediaIds.length} sélectionnée${referenceMediaIds.length > 1 ? 's' : ''}).`,
+            'error'
+          );
+          return;
+        }
+      }
       status.hidden = false;
       status.className = 'status-banner';
-      status.textContent = 'Envoi à ComfyUI au ratio exact de la case…';
+      status.textContent = refCount > 0
+        ? `Envoi à ComfyUI (img2img ×${refCount}, ratio exact de la case)…`
+        : 'Envoi à ComfyUI au ratio exact de la case…';
       try {
         const res = await apiRequest('POST', '/api/ai/comfy/generate', {
           projectId: ws.project.id,
           pageId: activePage.id,
           panelId: selectedPanel.id,
           prompt,
+          workflowId: selectedWfId || null,
+          referenceMediaIds: referenceMediaIds.length > 0 ? referenceMediaIds : null,
         });
         status.className = 'status-banner is-ok';
         status.textContent = `Image générée (${res.dimensions.width}×${res.dimensions.height}) : ${res.asset.relativePath}`;

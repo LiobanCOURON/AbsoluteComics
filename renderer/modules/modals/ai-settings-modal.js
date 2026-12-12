@@ -1,22 +1,29 @@
-import { DEFAULT_COMFY_WORKFLOW } from '/shared/comfy-math.mjs';
 import { apiRequest } from '../api.js';
 import { escapeHtml, openModal, showToast } from '../ui-helpers.js';
 
 export async function openAiSettingsModal() {
   let settings;
+  let workflows = [];
   try {
-    const res = await apiRequest('GET', '/api/settings');
-    settings = res.settings;
+    const [settingsRes, workflowsRes] = await Promise.all([
+      apiRequest('GET', '/api/settings'),
+      apiRequest('GET', '/api/workflows').catch(() => ({ workflows: [] })),
+    ]);
+    settings = settingsRes.settings;
+    workflows = workflowsRes.workflows || [];
   } catch (err) {
     showToast(err.message, 'error');
     return;
   }
 
-  const workflowPretty = JSON.stringify(
-    settings.comfyui?.workflow || DEFAULT_COMFY_WORKFLOW,
-    null,
-    2
-  );
+  const defaultWorkflowId = settings.comfyui?.defaultWorkflowId || '';
+  const workflowOptions = workflows
+    .filter((w) => !w.error)
+    .map(
+      (w) =>
+        `<option value="${escapeHtml(w.id)}" ${w.id === defaultWorkflowId ? 'selected' : ''}>${escapeHtml(w.name)}${w.hasLoadImage ? ' · img2img' : ''}</option>`
+    )
+    .join('');
 
   openModal({
     title: 'Paramètres IA locaux (LLM et ComfyUI)',
@@ -72,12 +79,21 @@ export async function openAiSettingsModal() {
             <input id="comfy-negative" class="input" type="text" value="${escapeHtml(settings.comfyui?.negativePrompt || '')}" />
           </div>
           <div class="field">
-            <label for="comfy-workflow">Workflow JSON API (variables : %prompt%, %negative%, %width%, %height%, %seed%)</label>
-            <textarea id="comfy-workflow" class="textarea tabular" rows="7">${escapeHtml(workflowPretty)}</textarea>
+            <label for="comfy-workflow-default">Workflow par défaut</label>
+            <select id="comfy-workflow-default" class="select">
+              <option value="">Automatique (1er workflow du dossier sans référence)</option>
+              ${workflowOptions}
+            </select>
+            <div class="meta-line">
+              Bibliothèque partagée : les workflows sont des fichiers <code>.json</code> (export « API Format » de ComfyUI)
+              dans le dossier <code>workflows/</code> de l'application. Prompt, négatif, dimensions et seed sont détectés
+              automatiquement ; les jetons <code>%prompt%</code>, <code>%negative%</code>, <code>%width%</code>,
+              <code>%height%</code>, <code>%seed%</code> restent acceptés. Un workflow contenant un nœud
+              <code>LoadImage</code> permet l'img2img.
+            </div>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
             <button type="button" id="btn-test-comfy" class="btn btn-sm">Tester ComfyUI</button>
-            <button type="button" id="btn-reset-workflow" class="btn btn-sm btn-ghost">Workflow par défaut</button>
           </div>
           <div id="comfy-test-status" class="status-banner" hidden></div>
         </section>
@@ -142,23 +158,8 @@ export async function openAiSettingsModal() {
         }
       });
 
-      dialog.querySelector('#btn-reset-workflow')?.addEventListener('click', () => {
-        dialog.querySelector('#comfy-workflow').value = JSON.stringify(
-          DEFAULT_COMFY_WORKFLOW,
-          null,
-          2
-        );
-      });
-
       dialog.querySelector('#ai-settings-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        let parsedWorkflow;
-        try {
-          parsedWorkflow = JSON.parse(dialog.querySelector('#comfy-workflow').value);
-        } catch {
-          showToast('Le workflow ComfyUI doit être un JSON valide.', 'error');
-          return;
-        }
 
         try {
           await apiRequest('PUT', '/api/settings', {
@@ -172,7 +173,7 @@ export async function openAiSettingsModal() {
               endpoint: dialog.querySelector('#comfy-endpoint').value.trim(),
               baseResolution: Number(dialog.querySelector('#comfy-res').value) || 1024,
               negativePrompt: dialog.querySelector('#comfy-negative').value,
-              workflow: parsedWorkflow,
+              defaultWorkflowId: dialog.querySelector('#comfy-workflow-default').value || '',
             },
           });
           showToast('Paramètres IA enregistrés.', 'success');

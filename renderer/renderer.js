@@ -11,6 +11,7 @@ const state = {
   activePageId: null,
   selectedPanelId: null,
   selectedBubbleId: null,
+  selectedLayerId: null,
   projectFilter: 'all',
   boardZoom: 0.3,
   boardMode: 'resize',
@@ -26,6 +27,55 @@ const state = {
 };
 
 const mainEl = document.getElementById('app-main');
+
+let boardDeleteInFlight = false;
+
+// The keyboard should never trigger a board shortcut while the person is
+// typing in a field, nor while an interactive control has focus (Enter would
+// otherwise activate the control and delete the selected panel).
+const isTextEntryTarget = (target) => {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(target.tagName);
+};
+
+// Suppr / Entrée sur une case ou une bulle sélectionnée la supprime, comme le
+// bouton « Supprimer » et l'entrée du menu contextuel. Ignoré quand une modale
+// ou un menu contextuel est ouvert, ou quand le focus clavier est dans un champ.
+const isBoardDeleteKey = (key) => key === 'Delete' || key === 'Enter' || key === 'Return';
+
+async function deleteSelectedBoardItem() {
+  if (boardDeleteInFlight) return;
+  const panelId = state.selectedPanelId;
+  const bubbleId = state.selectedBubbleId;
+  const layerId = state.selectedLayerId;
+  if (!panelId && !bubbleId) return;
+  boardDeleteInFlight = true;
+  const pageId = state.activePageId;
+  try {
+    if (panelId && layerId) {
+      // A compositing layer is selected: remove just that layer, keep the panel.
+      const panel = state.workspace?.panels?.find((p) => p.id === panelId);
+      const nextLayers = (panel?.imageLayers || []).filter((l) => l.id !== layerId);
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+        imageLayers: nextLayers,
+      });
+      state.selectedLayerId = null;
+    } else if (panelId) {
+      await apiRequest('DELETE', `/api/panels/${encodeURIComponent(panelId)}`);
+      state.selectedPanelId = null;
+    } else {
+      await apiRequest('DELETE', `/api/bubbles/${encodeURIComponent(bubbleId)}`);
+      state.selectedBubbleId = null;
+      state.selectedLayerId = null;
+    }
+    await actions.refreshWorkspace(pageId);
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    boardDeleteInFlight = false;
+  }
+}
 
 async function renderCurrentView() {
   if (!mainEl) return;
@@ -112,24 +162,33 @@ const actions = {
     state.activePageId = pageId;
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
+    state.selectedLayerId = null;
     renderCurrentView();
   },
 
   selectPanel(panelId, rerender = true) {
     state.selectedPanelId = panelId;
     state.selectedBubbleId = null;
+    state.selectedLayerId = null;
+    if (rerender) renderCurrentView();
+  },
+
+  selectLayer(layerId, rerender = true) {
+    state.selectedLayerId = layerId;
     if (rerender) renderCurrentView();
   },
 
   selectBubble(bubbleId, rerender = true) {
     state.selectedBubbleId = bubbleId;
     state.selectedPanelId = null;
+    state.selectedLayerId = null;
     if (rerender) renderCurrentView();
   },
 
   clearSelection() {
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
+    state.selectedLayerId = null;
     renderCurrentView();
   },
 
@@ -140,6 +199,7 @@ const actions = {
       state.activePageId = ws.pages[0]?.id || null;
       state.selectedPanelId = null;
       state.selectedBubbleId = null;
+      state.selectedLayerId = null;
       state.view = nextView;
       await renderCurrentView();
       window.scrollTo(0, 0);
@@ -155,6 +215,7 @@ const actions = {
       state.activePageId = ws.pages[0]?.id || null;
       state.selectedPanelId = null;
       state.selectedBubbleId = null;
+      state.selectedLayerId = null;
       state.view = 'export';
       await renderCurrentView();
       window.scrollTo(0, 0);
@@ -200,11 +261,27 @@ const actions = {
     state.activePageId = workspace.pages[0]?.id || null;
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
+    state.selectedLayerId = null;
     state.view = 'board';
     await renderCurrentView();
     window.scrollTo(0, 0);
   },
 };
+
+// Un seul listener global pour toute la vie de l'app : le renderer est
+// re-rendu à chaque action, on ne peut donc pas attacher ce raccourci au DOM
+// de l'atelier (il fuiterait à chaque re-rendu).
+window.addEventListener('keydown', (e) => {
+  if (state.view !== 'board' || !state.workspace) return;
+  if (!state.selectedPanelId && !state.selectedBubbleId) return;
+  if (!isBoardDeleteKey(e.key)) return;
+  if (isTextEntryTarget(e.target)) return;
+  const modalRoot = document.getElementById('modal-root');
+  if (modalRoot && !modalRoot.hidden) return;
+  if (document.querySelector('.ac-context-menu')) return;
+  e.preventDefault();
+  deleteSelectedBoardItem();
+});
 
 async function init() {
   try {

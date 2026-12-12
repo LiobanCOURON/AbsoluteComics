@@ -1594,14 +1594,19 @@ export function computeRectShapeSiblingAdaptation(
           }
         }
 
-        // Applies the translated source profile to one facing sibling edge.
+        // Applies the source profile OFFSET ALONG ITS LOCAL NORMAL to one
+        // facing sibling edge: the rendered gutter keeps the same perpendicular
+        // thickness on flats, slopes and around rounded "bosses" / pointed
+        // "arrows" (a plain translation would pinch the gutter on slopes).
         const followEdge = (cand) => {
           const e = cand.e;
           const u0r = rawU(e.p0);
           const u1r = rawU(e.p1);
           const lo = Math.min(u0r, u1r);
           const hi = Math.max(u0r, u1r);
-          if (Math.min(hi, 1) - Math.max(lo, 0) < 0.02) return;
+          const uMin = Math.max(0, lo);
+          const uMax = Math.min(1, hi);
+          if (uMax - uMin < 0.02) return;
           // Slanted facing edges (not nearly parallel to the source chord)
           // have no exact vertex correspondence: scalar mirror only.
           const cross = Math.abs(src.n[0] * e.n[1] - src.n[1] * e.n[0]);
@@ -1615,112 +1620,391 @@ export function computeRectShapeSiblingAdaptation(
             }
             return;
           }
-          // Translation mapping the source chord LINE onto the sibling's:
-          // the perpendicular distance between the two (parallel) lines,
-          // along the sibling's outward normal.
+          // Perpendicular distance between the source chord line and the
+          // sibling's facing line, along the sibling's outward normal. The
+          // offset direction is the source's outward normal (towards the
+          // sibling) so the GAP itself is preserved, not the axis distance.
           const g = (e.p0[0] - srcP0[0]) * e.n[0] + (e.p0[1] - srcP0[1]) * e.n[1];
-          const tvec = [e.n[0] * g, e.n[1] * g];
-          const profileAt = (u) => [
-            srcP0[0] + uh[0] * u * sLen + tvec[0] + src.n[0] * heightAt(u),
-            srcP0[1] + uh[1] * u * sLen + tvec[1] + src.n[1] * heightAt(u),
-          ];
-          const dispAt = (X) => {
-            const ur = rawU(X);
-            if (ur < -0.001 || ur > 1.001) return [0, 0];
-            const u = clamp(ur, 0, 1);
-            const P = profileAt(u);
-            return [P[0] - X[0], P[1] - X[1]];
-          };
-          const d0 = dispAt(e.p0);
-          const d1 = dispAt(e.p1);
-          const apexInside = 0.5 > lo + 0.02 && 0.5 < hi - 0.02;
-          const apexRel = (0.5 - lo) / (hi - lo || 1);
-          const dispLen = (d) => Math.hypot(d[0], d[1]);
-          const endpointsClear = dispLen(d0) < 0.05 && dispLen(d1) < 0.05;
+          const gap = -g; // signed: > 0 = towards the sibling
+          const gapAbs = Math.abs(gap);
 
-          // Scalar mirror: exact only when the sibling's edge spans the whole
-          // source chord (the mirrored bump then covers the edge exactly —
-          // same span, apex at the middle).
-          const spansMatch = Math.abs(lo) < 0.02 && Math.abs(hi - 1) < 0.02;
+          const baseAt = (u) => [
+            srcP0[0] + uh[0] * u * sLen,
+            srcP0[1] + uh[1] * u * sLen,
+          ];
+          const profileAt = (u) => {
+            const b0 = baseAt(u);
+            const h = heightAt(u);
+            return [b0[0] + src.n[0] * h, b0[1] + src.n[1] * h];
+          };
+          const derivAt = (u) => {
+            const dh =
+              srcMode === 'peak' ? (u < 0.5 ? 2 * depth : -2 * depth) : 4 * depth * (1 - 2 * u);
+            return [uh[0] * sLen + src.n[0] * dh, uh[1] * sLen + src.n[1] * dh];
+          };
+          const normalAt = (u) => {
+            const d = derivAt(u);
+            const l = Math.hypot(d[0], d[1]) || 1;
+            return [d[1] / l, -d[0] / l];
+          };
+          const offsetAt = (u) => {
+            const p0 = profileAt(u);
+            const n0 = normalAt(u);
+            return [p0[0] + n0[0] * gap, p0[1] + n0[1] * gap];
+          };
+          const lineIntersect = (p1, d1, p2, d2) => {
+            const den = d1[0] * d2[1] - d1[1] * d2[0];
+            if (Math.abs(den) < 1e-9) return null;
+            const t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / den;
+            return [p1[0] + d1[0] * t, p1[1] + d1[1] * t];
+          };
+          // A pointed source has two straight halves: their offset lines meet
+          // at a miter apex (constant perpendicular distance on both slopes).
+          let peakApex = null;
+          if (srcMode === 'peak') {
+            const nL = normalAt(0.25);
+            const nR = normalAt(0.75);
+            const f0 = profileAt(0);
+            const f1 = profileAt(1);
+            const fMid = profileAt(0.5);
+            peakApex = lineIntersect(
+              [f0[0] + nL[0] * gap, f0[1] + nL[1] * gap],
+              [fMid[0] - f0[0], fMid[1] - f0[1]],
+              [f1[0] + nR[0] * gap, f1[1] + nR[1] * gap],
+              [fMid[0] - f1[0], fMid[1] - f1[1]]
+            );
+          }
+          const pointAt = (u) =>
+            srcMode === 'peak' && Math.abs(u - 0.5) < 1e-4 && peakApex
+              ? peakApex
+              : offsetAt(u);
+          const localAt = (u) => pageToLocal(b, pointAt(u));
+          const inside = (L) => L[0] >= -0.02 && L[0] <= 100.02 && L[1] >= -0.02 && L[1] <= 100.02;
+
+          // Snaps chain points that sit within a hair of the box border onto
+          // it (offset endpoints can land just inside) and then drops knots
+          // that collapse onto each other.
+          const snapChain = (points) => {
+            const out = [];
+            for (const m of points) {
+              const L = pageToLocal(b, m.pt);
+              for (let c = 0; c < 2; c += 1) {
+                if (Math.abs(L[c]) < 0.8) L[c] = 0;
+                else if (Math.abs(L[c] - 100) < 0.8) L[c] = 100;
+              }
+              const P = [b.x + (L[0] * b.w) / 100, b.y + (L[1] * b.h) / 100];
+              const last = out[out.length - 1];
+              if (last && Math.hypot(P[0] - last.pt[0], P[1] - last.pt[1]) < 0.08) continue;
+              out.push({ ...m, pt: P });
+            }
+            return out;
+          };
+
+          // Replaces the candidate edge with the chain, keeping the other
+          // frame vertices. Shared by the true offset and the legacy envelope.
+          const commitChain = (chain, segCurves) => {
+            if (chain.length < 2) return false;
+            const chainLocal = chain.map((m) => pageToLocal(b, m.pt));
+            for (const L of chainLocal) {
+              for (let c = 0; c < 2; c += 1) {
+                // Boundary crossings sit on the box edge up to float noise;
+                // anything genuinely outside means the box cannot carry the
+                // chain and the scalar mirror must be used instead.
+                if (L[c] < 0) {
+                  if (L[c] < -0.05) return false;
+                  L[c] = 0;
+                } else if (L[c] > 100) {
+                  if (L[c] > 100.05) return false;
+                  L[c] = 100;
+                }
+              }
+            }
+            if (!chainLocal.every(inBox)) return false;
+            const baseCount = frameVerts.length;
+            const newVerts = [];
+            for (let i = 0; i < baseCount; i += 1) {
+              if (i === cand.idx) newVerts.push(...chainLocal);
+              else if (i === (cand.idx + 1) % baseCount) continue;
+              else newVerts.push([frameVerts[i][0], frameVerts[i][1]]);
+            }
+            const newCurves = [...frameCurves];
+            const newModes = [...frameModes];
+            newCurves.splice(cand.idx, 1, ...segCurves);
+            newModes.splice(cand.idx, 1, ...segCurves.map(() => 'curve'));
+            const newRadii = [...frameRadii];
+            const extraKnots = chainLocal.length - 2;
+            if (extraKnots > 0) {
+              newRadii.splice(cand.idx + 1, 0, ...Array(extraKnots).fill(0));
+            }
+            setVertexPatch(newVerts, newCurves, newModes, newRadii, true);
+            return true;
+          };
+
+          // Legacy translated-envelope path: used when the true offset cannot
+          // be represented inside the sibling box (very distant facing panel,
+          // deep point) — same angle, axis gap preserved.
+          const legacyEnvelope = () => {
+            const tvec = [e.n[0] * g, e.n[1] * g];
+            const prof = (u) => {
+              const p0 = profileAt(u);
+              return [p0[0] + tvec[0], p0[1] + tvec[1]];
+            };
+            const dispAt = (X) => {
+              const ur = rawU(X);
+              if (ur < -0.001 || ur > 1.001) return [0, 0];
+              const P = prof(clamp(ur, 0, 1));
+              return [P[0] - X[0], P[1] - X[1]];
+            };
+            const d0 = dispAt(e.p0);
+            const d1 = dispAt(e.p1);
+            const apexInside = 0.5 > lo + 0.02 && 0.5 < hi - 0.02;
+            const apexRel = (0.5 - lo) / (hi - lo || 1);
+            const dispLen = (d) => Math.hypot(d[0], d[1]);
+            const endpointsClear = dispLen(d0) < 0.05 && dispLen(d1) < 0.05;
+            const legacyScalar = () => {
+              const dMid = dispAt(e.mid);
+              const scalar = (dMid[0] * e.n[0] + dMid[1] * e.n[1]) / e.bulgeScale;
+              if (Math.abs(scalar) < 0.05 && !endpointsClear) return;
+              setCurve(entry, cand.idx, clamp(scalar, -28, 28));
+              setMode(entry, cand.idx, srcMode);
+            };
+            const spansMatch = Math.abs(lo) < 0.02 && Math.abs(hi - 1) < 0.02;
+            if (spansMatch && apexInside && (srcMode === 'curve' || Math.abs(apexRel - 0.5) < 0.06)) {
+              legacyScalar();
+              return;
+            }
+            const entries = [
+              { u: u0r, pt: e.p0, on: u0r >= -0.001 && u0r <= 1.001 },
+              { u: u1r, pt: e.p1, on: u1r >= -0.001 && u1r <= 1.001 },
+            ];
+            for (const k of [0, 0.5, 1]) {
+              if (k > lo + 1e-4 && k < hi - 1e-4) entries.push({ u: k, pt: null, on: true });
+            }
+            entries.sort((a, b2) => a.u - b2.u);
+            const chain = [];
+            for (const en of entries) {
+              const pt = en.pt === null ? prof(en.u) : en.on ? prof(clamp(en.u, 0, 1)) : en.pt;
+              const last = chain[chain.length - 1];
+              if (last && Math.hypot(pt[0] - last.pt[0], pt[1] - last.pt[1]) < 0.08) continue;
+              chain.push({ u: en.u, on: en.on, pt });
+            }
+            if (u1r < u0r) chain.reverse();
+            const snapped = snapChain(chain);
+            if (snapped.length < 2) {
+              legacyScalar();
+              return;
+            }
+            const segCurves = [];
+            for (let s = 0; s + 1 < snapped.length; s += 1) {
+              const a = snapped[s];
+              const c = snapped[s + 1];
+              let val = 0;
+              if (srcMode === 'curve' && a.on && c.on) {
+                const segLen = Math.hypot(c.pt[0] - a.pt[0], c.pt[1] - a.pt[1]) || 1;
+                const nSeg = [(c.pt[1] - a.pt[1]) / segLen, -(c.pt[0] - a.pt[0]) / segLen];
+                const apex = prof((a.u + c.u) / 2);
+                const chordMid = [(a.pt[0] + c.pt[0]) / 2, (a.pt[1] + c.pt[1]) / 2];
+                val =
+                  ((apex[0] - chordMid[0]) * nSeg[0] + (apex[1] - chordMid[1]) * nSeg[1]) /
+                  e.bulgeScale;
+                if (Math.abs(val) < 0.05) val = 0;
+              }
+              segCurves.push(clamp(round1(val), -28, 28));
+            }
+            if (!commitChain(snapped, segCurves)) legacyScalar();
+          };
+
+          // Scalar mirror fallback (same span / no room for a chain).
           const scalarMirror = () => {
-            const dMid = dispAt(e.mid);
-            const scalar = (dMid[0] * e.n[0] + dMid[1] * e.n[1]) / e.bulgeScale;
-            if (Math.abs(scalar) < 0.05 && !endpointsClear) return;
+            const ur = clamp(rawU(e.mid), uMin, uMax);
+            const P = pointAt(ur);
+            const D = [P[0] - e.mid[0], P[1] - e.mid[1]];
+            const scalar = (D[0] * e.n[0] + D[1] * e.n[1]) / e.bulgeScale;
+            if (Math.abs(scalar) < 0.05) return;
             setCurve(entry, cand.idx, clamp(scalar, -28, 28));
             setMode(entry, cand.idx, srcMode);
           };
-          if (spansMatch && apexInside && (srcMode === 'curve' || Math.abs(apexRel - 0.5) < 0.06)) {
-            scalarMirror();
-            return;
-          }
 
-          // Envelope chain ("plats là où non nécessaire") : the edge stays on
-          // its own line outside the source chord's span and follows the
-          // translated profile inside it — breakpoints at the chord ends and
-          // at the apex, so every segment keeps the source's exact slope.
-          const entries = [
-            { u: u0r, pt: e.p0, on: u0r >= -0.001 && u0r <= 1.001 },
-            { u: u1r, pt: e.p1, on: u1r >= -0.001 && u1r <= 1.001 },
-          ];
-          for (const k of [0, 0.5, 1]) {
-            if (k > lo + 1e-4 && k < hi - 1e-4) entries.push({ u: k, pt: null, on: true });
+          // Locate the part of the profile that stays inside the sibling box
+          // (the box clips it near the source's corners). The run around the
+          // source apex — or around the middle of the facing span when the
+          // apex lies outside it — is the one the facing edge must follow.
+          const findRun = (anchor) => {
+            if (!inside(localAt(anchor))) return null;
+            const N = 96;
+            const samples = [];
+            for (let i = 0; i <= N; i += 1) {
+              const u = uMin + ((uMax - uMin) * i) / N;
+              samples.push({ u, L: localAt(u) });
+            }
+            let ai = 0;
+            let best = Infinity;
+            for (let i = 0; i < samples.length; i += 1) {
+              const d = Math.abs(samples[i].u - anchor);
+              if (d < best && inside(samples[i].L)) {
+                best = d;
+                ai = i;
+              }
+            }
+            if (!Number.isFinite(best)) return null;
+            let si = ai;
+            while (si > 0 && inside(samples[si - 1].L)) si -= 1;
+            let ei = ai;
+            while (ei < N && inside(samples[ei + 1].L)) ei += 1;
+            const crossing = (uIn, uOut) => {
+              let a = uIn;
+              let z = uOut;
+              for (let k = 0; k < 36; k += 1) {
+                const m = (a + z) / 2;
+                if (inside(localAt(m))) a = m;
+                else z = m;
+              }
+              return a;
+            };
+            return {
+              uStart: si === 0 ? uMin : crossing(samples[si].u, samples[si - 1].u),
+              uEnd: ei === N ? uMax : crossing(samples[ei].u, samples[ei + 1].u),
+            };
+          };
+          // The true offset is only used when the apex neighbourhood fits in
+          // the sibling box; a deep point the box cannot carry falls back to
+          // the legacy translated envelope. A sibling lying entirely under one
+          // flank (apex outside its facing span) still follows the true offset
+          // of that flank — the gutter stays perpendicular there too.
+          const apexInSpan = 0.5 > uMin + 1e-4 && 0.5 < uMax - 1e-4;
+          const apexOffsetInside = apexInSpan && inside(localAt(0.5));
+          if (!inBand || (apexInSpan && !apexOffsetInside)) {
+            legacyEnvelope();
+            return;
           }
-          entries.sort((a, b2) => a.u - b2.u);
+          const anchorU = apexInSpan ? 0.5 : (uMin + uMax) / 2;
+          const runRange = findRun(anchorU);
+          if (!runRange || runRange.uEnd - runRange.uStart < 0.02) {
+            legacyEnvelope();
+            return;
+          }
+          const { uStart, uEnd } = runRange;
+
+          // Chain along the facing edge: the offset run (with the apex knot)
+          // and, where the box leaves room, the untouched end(s) of the edge.
+          const run = [{ u: uStart, pt: pointAt(uStart) }];
+          if (uStart + 0.02 < 0.5 && 0.5 < uEnd - 0.02) run.push({ u: 0.5, pt: pointAt(0.5) });
+          run.push({ u: uEnd, pt: pointAt(uEnd) });
+
+          const distToSource = (X) => {
+            let d = Infinity;
+            for (let i = 0; i <= 160; i += 1) {
+              const P = profileAt(i / 160);
+              d = Math.min(d, Math.hypot(P[0] - X[0], P[1] - X[1]));
+            }
+            return d;
+          };
+          // Keep an endpoint only where the box corner leaves room for it.
+          const safeEnd = (X) => distToSource(X) > Math.max(0, gapAbs - 0.18);
+
+          // The run meets the sibling edge either at the source clamp (a flat
+          // extension back to the edge endpoint is needed) or on a box side.
+          // A crossing of the side ADJACENT to the followed edge already
+          // reaches the frame's next corner: adding that corner would make the
+          // contour backtrack along the box border.
+          const [lp0, lp1] = cand.local;
+          const horizontal = Math.abs(lp0[1] - lp1[1]) < 1e-6;
+          const onEdgeLine = (P) => {
+            const L = pageToLocal(b, P);
+            return horizontal ? Math.abs(L[1] - lp0[1]) < 1 : Math.abs(L[0] - lp0[0]) < 1;
+          };
+          const dist = (P, Q) => Math.hypot(P[0] - Q[0], P[1] - Q[1]);
+
+          // The chain always runs from edge endpoint p0 to endpoint p1 (the
+          // polygon's direction); the u parameters just say whether that is
+          // increasing or decreasing along the source chord.
+          const ascending = u1r >= u0r;
+          const runOrdered = ascending ? run : [...run].reverse();
           const chain = [];
-          for (const en of entries) {
-            const pt = en.pt === null ? profileAt(en.u) : en.on ? profileAt(clamp(en.u, 0, 1)) : en.pt;
+          const keepStart =
+            safeEnd(e.p0) &&
+            onEdgeLine(runOrdered[0].pt) &&
+            dist(e.p0, runOrdered[0].pt) > 0.6;
+          if (keepStart) chain.push({ u: u0r, pt: e.p0, flat: true });
+          for (const m of runOrdered) {
             const last = chain[chain.length - 1];
-            if (last && Math.hypot(pt[0] - last.pt[0], pt[1] - last.pt[1]) < 0.08) continue;
-            chain.push({ u: en.u, on: en.on, pt });
+            if (last && dist(m.pt, last.pt) < 0.08) continue;
+            chain.push({ u: m.u, pt: m.pt, flat: false });
           }
-          if (u1r < u0r) chain.reverse();
-          if (chain.length < 2) {
-            scalarMirror();
-            return;
-          }
-          const chainLocal = chain.map((m) => pageToLocal(b, m.pt));
-          if (!chainLocal.every(inBox)) {
-            scalarMirror();
-            return;
-          }
-          // Per-segment curve values: a curve-mode source's on-profile pairs
-          // are exact parabola arcs (quadratic bezier through the apex), the
-          // rest is straight. Computed on the final chain order so each
+          const lastRunPt = runOrdered[runOrdered.length - 1].pt;
+          const keepEnd =
+            safeEnd(e.p1) &&
+            onEdgeLine(lastRunPt) &&
+            dist(e.p1, lastRunPt) > 0.6;
+          if (keepEnd) chain.push({ u: u1r, pt: e.p1, flat: true });
+          const snappedChain = snapChain(chain);
+          chain.length = 0;
+          chain.push(...snappedChain);
+          // Per-segment curve values: quadratic arcs through the true offset
+          // midpoint, straight elsewhere. Computed in final chain order so the
           // segment normal is the polygon's outward one.
           const segCurves = [];
           for (let s = 0; s + 1 < chain.length; s += 1) {
             const a = chain[s];
             const c = chain[s + 1];
             let val = 0;
-            if (srcMode === 'curve' && a.on && c.on) {
+            if (srcMode === 'curve' && !a.flat && !c.flat) {
               const segLen = Math.hypot(c.pt[0] - a.pt[0], c.pt[1] - a.pt[1]) || 1;
               const nSeg = [(c.pt[1] - a.pt[1]) / segLen, -(c.pt[0] - a.pt[0]) / segLen];
-              const apex = profileAt((a.u + c.u) / 2);
               const chordMid = [(a.pt[0] + c.pt[0]) / 2, (a.pt[1] + c.pt[1]) / 2];
-              val =
-                ((apex[0] - chordMid[0]) * nSeg[0] + (apex[1] - chordMid[1]) * nSeg[1]) / e.bulgeScale;
+              const proj = (P) =>
+                ((P[0] - chordMid[0]) * nSeg[0] + (P[1] - chordMid[1]) * nSeg[1]) / e.bulgeScale;
+              const midP = pointAt((a.u + c.u) / 2);
+              const midVal = proj(midP);
+              // A quadratic through the apex is flatter than the exact offset
+              // near the shoulders: sample the exact offset and enlarge the
+              // bulge so the follower never cuts into the gutter there.
+              let val0 = midVal;
+              for (let k = 1; k <= 5; k += 1) {
+                const t = k / 6;
+                const uu = a.u + (c.u - a.u) * t;
+                const ratio = proj(pointAt(uu)) / (4 * t * (1 - t));
+                val0 = midVal <= 0 ? Math.min(val0, ratio) : Math.max(val0, ratio);
+              }
+              val = val0;
+              // Refine against the exact source profile: the quadratic must
+              // keep the canonical distance at the shoulders too, not only at
+              // the sampled knots (a plain apex fit leaves the rendered gutter
+              // ~0.15 page% thinner there on a deep boss).
+              if (Math.abs(val) > 0.05 && gapAbs > 0.05) {
+                const target = gapAbs;
+                for (let it = 0; it < 4; it += 1) {
+                  const bulge = val * e.bulgeScale;
+                  const ctrl = [
+                    chordMid[0] + nSeg[0] * bulge * 2,
+                    chordMid[1] + nSeg[1] * bulge * 2,
+                  ];
+                  let md = Infinity;
+                  for (let i = 0; i <= 12; i += 1) {
+                    const t = i / 12;
+                    const mt = 1 - t;
+                    const qx = mt * mt * a.pt[0] + 2 * mt * t * ctrl[0] + t * t * c.pt[0];
+                    const qy = mt * mt * a.pt[1] + 2 * mt * t * ctrl[1] + t * t * c.pt[1];
+                    for (let j = 0; j <= 8; j += 1) {
+                      const P = profileAt(a.u + (c.u - a.u) * (j / 8));
+                      const d = Math.hypot(qx - P[0], qy - P[1]);
+                      if (d < md) md = d;
+                    }
+                  }
+                  if (!Number.isFinite(md) || md <= 1e-6) break;
+                  const factor = target / md;
+                  if (Math.abs(factor - 1) < 0.01) break;
+                  // Positive bulges point towards the source: growing them
+                  // shrinks the gutter, so the correction is inverted.
+                  if (val < 0) val *= factor;
+                  else val /= factor;
+                }
+              }
               if (Math.abs(val) < 0.05) val = 0;
             }
             segCurves.push(clamp(round1(val), -28, 28));
           }
-          // Vertex path: the edge chain carries the translated profile.
-          const baseCount = frameVerts.length;
-          const newVerts = [];
-          for (let i = 0; i < baseCount; i += 1) {
-            if (i === cand.idx) newVerts.push(...chainLocal);
-            else if (i === (cand.idx + 1) % baseCount) continue;
-            else newVerts.push([frameVerts[i][0], frameVerts[i][1]]);
-          }
-          const newCurves = [...frameCurves];
-          const newModes = [...frameModes];
-          newCurves.splice(cand.idx, 1, ...segCurves);
-          newModes.splice(cand.idx, 1, ...segCurves.map(() => 'curve'));
-          const newRadii = [...frameRadii];
-          const extraKnots = chainLocal.length - 2;
-          if (extraKnots > 0) {
-            newRadii.splice(cand.idx + 1, 0, ...Array(extraKnots).fill(0));
-          }
-          setVertexPatch(newVerts, newCurves, newModes, newRadii, true);
+          if (!commitChain(chain, segCurves)) scalarMirror();
         };
 
         // Flatten transition: previously-deformed edge now straight. Scalar

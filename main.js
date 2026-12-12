@@ -28,6 +28,7 @@ function resolvePaths() {
       rootDir: userData,
       dataDir: path.join(userData, 'data'),
       imagesDir: path.join(userData, 'images'),
+      workflowsDir: path.join(userData, 'workflows'),
       seedDir: path.join(__dirname, 'seed-assets'),
     };
   }
@@ -35,6 +36,7 @@ function resolvePaths() {
     rootDir: __dirname,
     dataDir: path.join(__dirname, 'data'),
     imagesDir: path.join(__dirname, 'images'),
+    workflowsDir: path.join(__dirname, 'workflows'),
     seedDir: path.join(__dirname, 'seed-assets'),
   };
 }
@@ -63,8 +65,12 @@ app.whenReady().then(async () => {
   const { createStorage } = await import('./storage/db.mjs');
   const { createApiRouter } = await import('./storage/api-router.mjs');
 
-  storageInstance = createStorage(paths);
-  apiHandler = createApiRouter(storageInstance);
+  // Les workflows livrés avec l'app (dossier workflows/ embarqué) sont
+  // copiés au démarrage dans le dossier utilisateur, fichiers manquants seulement.
+  storageInstance = createStorage({
+    ...paths,
+    bundledWorkflowsDir: path.join(__dirname, 'workflows'),
+  });  apiHandler = createApiRouter(storageInstance);
 
   protocol.handle('app', (request) => {
     const url = new URL(request.url);

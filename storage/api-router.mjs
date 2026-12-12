@@ -174,6 +174,26 @@ export function createApiRouter(storage) {
         return { status: 200, data: { settings: storage.saveSettings(body) } };
       }
 
+      // ComfyUI workflows (shared library backed by the workflows/ folder)
+      if (cleanMethod === 'GET' && cleanPath === '/api/workflows') {
+        return { status: 200, data: { workflows: storage.listWorkflows() } };
+      }
+      match = cleanPath.match(/^\/api\/workflows\/([^/]+)$/);
+      if (match) {
+        const workflowId = decodeURIComponent(match[1]);
+        if (cleanMethod === 'GET') {
+          const workflow = storage.getWorkflow(workflowId);
+          if (!workflow) return { status: 404, data: { error: 'Workflow introuvable.' } };
+          return { status: 200, data: { workflow } };
+        }
+        if (cleanMethod === 'PUT') {
+          return { status: 200, data: { workflow: storage.saveWorkflow(workflowId, body) } };
+        }
+        if (cleanMethod === 'DELETE') {
+          return { status: 200, data: storage.deleteWorkflow(workflowId) };
+        }
+      }
+
       // AI connectors
       if (cleanMethod === 'POST' && cleanPath === '/api/ai/llm/test') {
         const settings = storage.getSettings();

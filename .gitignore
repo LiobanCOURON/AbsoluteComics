@@ -11,4 +11,5 @@ Thumbs.db
 # Données locales de l'application (jamais versionnées)
 data/
 images/
+workflows/
 .playwright-cli/

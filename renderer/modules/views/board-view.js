@@ -9,6 +9,7 @@ import {
   computeCanonicalGapRealignment,
   computeEdgeGeometry,
   computeObliqueSiblingAdaptation,
+  computeOrphanedConversionRestores,
   computePanelShapeOverflow,
   computeRectShapeSiblingAdaptation,
   findObliqueEdgeIndex,
@@ -1194,6 +1195,55 @@ function withCanonicalRealignment(pagePanels, updates, anchoredPanelId, gapPct) 
   );
 }
 
+// Applique des mises à jour sur des copies en mémoire (positions/formes) pour
+// que les calculs suivants voient la géométrie patchée.
+function patchPanelsLocally(pagePanels, updates) {
+  const map = new Map((updates || []).map((u) => [u.id, u.patch]));
+  return pagePanels.map((p) => (map.has(p.id) ? { ...p, ...map.get(p.id) } : p));
+}
+
+// Mises à jour auto des cases après un déplacement/redimensionnement : chaque
+// case déformée (la case déplacée d'abord, puis toute autre source déformée)
+// redérive ses conversions « excroissance » contre la géométrie à jour — une
+// case convertie reprend la forme du profil à la nouvelle position relative,
+// et une conversion dont la source ne fait plus face repasse en rectangle
+// simple (computeOrphanedConversionRestores).
+function computeMoveShapeRefresh(panels, movedPanelId, { fixedGap, gapPct }) {
+  if (!fixedGap) return [];
+  if (!panels.some((p) => p.id === movedPanelId)) return [];
+  const sources = [movedPanelId];
+  for (const p of panels) {
+    if (p.id === movedPanelId) continue;
+    const n = parsePolygonVertices(p.clipPolygon).length;
+    const curves = parseEdgeCurves(p.edgeCurves, n);
+    if (!curves.some((c) => Math.abs(c) > 0.15)) continue;
+    sources.push(p.id);
+  }
+  const lists = [];
+  for (const srcId of sources) {
+    const p = panels.find((q) => q.id === srcId);
+    if (!p) continue;
+    const n = parsePolygonVertices(p.clipPolygon).length;
+    const curves = parseEdgeCurves(p.edgeCurves, n);
+    const modes = parseEdgeModes(p.edgeModes, n);
+    const radii = parseCornerRadii(p.cornerRadii);
+    lists.push(
+      computeRectShapeSiblingAdaptation(panels, srcId, curves, radii, {
+        fixedGap,
+        gapPct,
+        edgeModes: modes,
+        prevCurves: curves,
+      })
+    );
+  }
+  const shapeSibs = mergePanelUpdates(...lists);
+  const followed = new Set(shapeSibs.map((u) => u.id));
+  const orphans = computeOrphanedConversionRestores(panels, { gapPct }).filter(
+    (u) => !followed.has(u.id)
+  );
+  return mergePanelUpdates(shapeSibs, orphans);
+}
+
 function applyLiveSiblingUpdate(container, pagePanels, update) {
   const panelEl = container.querySelector(`[data-panel-id="${update.id}"]`);
   const panel = pagePanels.find((p) => p.id === update.id);
@@ -1827,6 +1877,17 @@ function bindBoardEvents(
         latestY = Math.max(0, Math.min(100 - panel.h, Math.round((origY + dyPct) * 10) / 10));
         el.style.left = `${latestX}%`;
         el.style.top = `${latestY}%`;
+        if (!fixedGap) return;
+        // Aperçu live : recalage des coordonnées voisines + re-dérivation des
+        // formes (conversions excroissance) contre la position en cours.
+        const liveMove = [{ id: panelId, patch: { x: latestX, y: latestY } }];
+        const liveBase = patchPanelsLocally(pagePanels, liveMove);
+        const posUpdates = withCanonicalRealignment(liveBase, liveMove, panelId, gapPct);
+        const livePatched = patchPanelsLocally(liveBase, posUpdates);
+        const shapeUpdates = computeMoveShapeRefresh(livePatched, panelId, { fixedGap, gapPct });
+        for (const u of mergePanelUpdates(posUpdates, shapeUpdates)) {
+          applyLiveSiblingUpdate(container, livePatched, u);
+        }
       };
 
       const onUp = async () => {
@@ -1836,14 +1897,15 @@ function bindBoardEvents(
           const dx = Math.round((latestX - origX) * 10) / 10;
           const dy = Math.round((latestY - origY) * 10) / 10;
           // Déplacement libre : la case déplacée est ancrée, le recalage
-          // repousse uniquement les cases trop proches ou chevauchantes.
+          // repousse uniquement les cases trop proches ou chevauchantes, et
+          // les cases déformées voisines suivent la nouvelle position.
+          const liveMove = [{ id: panelId, patch: { x: latestX, y: latestY } }];
+          const liveBase = patchPanelsLocally(pagePanels, liveMove);
+          const posUpdates = withCanonicalRealignment(liveBase, liveMove, panelId, gapPct);
+          const livePatched = patchPanelsLocally(liveBase, posUpdates);
+          const shapeUpdates = computeMoveShapeRefresh(livePatched, panelId, { fixedGap, gapPct });
           await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
-            updates: withCanonicalRealignment(
-              pagePanels,
-              [{ id: panelId, patch: { x: latestX, y: latestY } }],
-              panelId,
-              gapPct
-            ),
+            updates: mergePanelUpdates(posUpdates, shapeUpdates),
           });
           // Move locked bubbles attached to this panel
           const lockedBubbles = pageBubbles.filter((b) => b.panelId === panelId && b.positionLocked);
@@ -1947,13 +2009,17 @@ function bindBoardEvents(
         window.removeEventListener('mouseup', onUp);
         // Recalage complet : au-delà des adjacentes immédiates, toute ligne de
         // gouttière dérivée (écart dérivé ou chevauchement) est remise à
-        // l'écart canonique avant la sauvegarde.
-        const updates = withCanonicalRealignment(
+        // l'écart canonique avant la sauvegarde, et les cases déformées
+        // voisines redérivent leurs formes contre le nouveau rectangle.
+        const posUpdates = withCanonicalRealignment(
           pagePanels,
           [{ id: panelId, patch: latestRect }, ...latestAdjacents],
           panelId,
           gapPct
         );
+        const patched = patchPanelsLocally(pagePanels, posUpdates);
+        const shapeUpdates = computeMoveShapeRefresh(patched, panelId, { fixedGap, gapPct });
+        const updates = mergePanelUpdates(posUpdates, shapeUpdates);
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
         });
@@ -2731,7 +2797,8 @@ function bindBoardEvents(
           h: selectedPanel.h,
         };
         const newRect = { ...origRect, [field]: value };
-        // Champs Inspecteur : même adaptation que les poignées + recalage complet.
+        // Champs Inspecteur : même adaptation que les poignées + recalage
+        // complet + re-dérivation des formes déformées voisines.
         const adjacents = computeAdjacentPanelsOnResize(
           pagePanels,
           selectedPanel.id,
@@ -2739,13 +2806,19 @@ function bindBoardEvents(
           newRect,
           { fixedGap, gapPct }
         );
+        const posUpdates = withCanonicalRealignment(
+          pagePanels,
+          [{ id: selectedPanel.id, patch: newRect }, ...adjacents],
+          selectedPanel.id,
+          gapPct
+        );
+        const patched = patchPanelsLocally(pagePanels, posUpdates);
+        const shapeUpdates = computeMoveShapeRefresh(patched, selectedPanel.id, {
+          fixedGap,
+          gapPct,
+        });
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
-          updates: withCanonicalRealignment(
-            pagePanels,
-            [{ id: selectedPanel.id, patch: newRect }, ...adjacents],
-            selectedPanel.id,
-            gapPct
-          ),
+          updates: mergePanelUpdates(posUpdates, shapeUpdates),
         });
         await actions.refreshWorkspace(activePage?.id);
       });

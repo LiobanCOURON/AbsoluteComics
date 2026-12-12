@@ -1091,7 +1091,8 @@ export function setEdgeInclinationDeg(vertices, edgeIndex, inclinationDeg) {
  * dirAxis: 'h' when the converted side is horizontal (top/bottom), 'v' for
  * left/right sides.
  */
-function collapseBoxDerivedPoly(sibVerts, sibRadii, dirAxis) {
+function collapseBoxDerivedPoly(sibVerts, sibRadii, dirAxis, opts = {}) {
+  const { keepTest = null, curves = null, modes = null } = opts;
   const n = sibVerts.length;
   const CORNERS = [
     [0, 0],
@@ -1108,7 +1109,14 @@ function collapseBoxDerivedPoly(sibVerts, sibRadii, dirAxis) {
     if (!m) run.push(i);
   });
   if (run.length === 0) {
-    return { verts: sibVerts.map((v) => [v[0], v[1]]), radii: sibRadii.slice(0, 4), dropIndices: [] };
+    return {
+      verts: sibVerts.map((v) => [v[0], v[1]]),
+      radii: sibRadii.slice(0, 4),
+      curves: curves ? curves.slice() : [0, 0, 0, 0],
+      modes: modes ? modes.slice() : ['curve', 'curve', 'curve', 'curve'],
+      dropIndices: [],
+      partial: false,
+    };
   }
   if (run.length > 4) return null;
   // Contiguity within the run (cyclic vertex order, no wrap check between
@@ -1116,10 +1124,15 @@ function collapseBoxDerivedPoly(sibVerts, sibRadii, dirAxis) {
   for (let k = 0; k + 1 < run.length; k += 1) {
     if ((run[k] + 1) % n !== run[k + 1]) return null;
   }
+  // Knots outside the source chord's span belong to another deformation that
+  // shares this side: they are kept and the collapse only clears the in-span
+  // portion (the re-follow then composes with the preserved knots).
+  const dropped = keepTest ? run.filter((i) => !keepTest(sibVerts[i])) : run.slice();
+  if (dropped.length === 0) return null; // rien à effondrer dans l'envergure
   let onLine = 0;
   let offLine = 0;
   let lineSide = null; // perpendicular coordinate (0 or 100) of the converted side's line
-  for (const i of run) {
+  for (const i of dropped) {
     const v = sibVerts[i];
     const atEnd = Math.abs(v[tang]) <= 0.6 || Math.abs(v[tang] - 100) <= 0.6;
     if (atEnd) continue;
@@ -1134,21 +1147,66 @@ function collapseBoxDerivedPoly(sibVerts, sibRadii, dirAxis) {
     }
   }
   if (onLine > 2 || offLine > 1) return null;
-  // Rebuild the 4 corners in cyclic order, skipping the run (displaced
-  // corners re-collapsing to their corner, knots and apex dropped) and
-  // re-derive radii from the corner vertices when present.
-  const collapsed = [];
-  const radii = [0, 0, 0, 0];
-  for (let i = 0; i < n; i += 1) {
-    if (run.includes(i)) continue;
-    const c = marks[i];
-    const ci = CORNERS.indexOf(c);
-    collapsed.push(ci);
-    radii[ci] = sibRadii[i] ?? 0;
+  // Rebuild the vertex run: full collapse re-derives the 4 plain corners
+  // (displaced corners re-collapse, knots and apex dropped); a partial
+  // collapse keeps every vertex outside the span, in cyclic order, with its
+  // own radius, and flattens only the merged boundary edge (the re-follow
+  // re-covers it with the translated profile).
+  if (dropped.length === run.length) {
+    const collapsed = [];
+    const radii = [0, 0, 0, 0];
+    const polyIdxOfCorner = [-1, -1, -1, -1];
+    for (let i = 0; i < n; i += 1) {
+      if (run.includes(i)) continue;
+      const c = marks[i];
+      const ci = CORNERS.indexOf(c);
+      collapsed.push(ci);
+      radii[ci] = sibRadii[i] ?? 0;
+      polyIdxOfCorner[ci] = i;
+    }
+    if (collapsed.length !== [...new Set(collapsed)].length || collapsed.length < 3) return null;
+    const verts = CORNERS.map((c) => [c[0], c[1]]);
+    // Les côtés non reconstruits reportent la courbe et le mode de l'arête du
+    // poly qui part du coin correspondant (le V en mode peak d'une autre
+    // déformation survit à la ré-application) ; le côté converti — le coin
+    // avalé par la série — repart à plat et est re-dérivé par la chaîne.
+    const outCurves = [0, 0, 0, 0];
+    const outModes = ['curve', 'curve', 'curve', 'curve'];
+    for (let ci = 0; ci < 4; ci += 1) {
+      const pi = polyIdxOfCorner[ci];
+      if (pi < 0) continue;
+      outCurves[ci] = curves ? curves[pi] ?? 0 : 0;
+      outModes[ci] = modes ? modes[pi] ?? 'curve' : 'curve';
+    }
+    return {
+      verts,
+      radii,
+      curves: outCurves,
+      modes: outModes,
+      dropIndices: run,
+      partial: false,
+    };
   }
-  if (collapsed.length !== [...new Set(collapsed)].length || collapsed.length < 3) return null;
-  const verts = CORNERS.map((c) => [c[0], c[1]]);
-  return { verts, radii, dropIndices: run };
+  const keptIdx = [];
+  for (let i = 0; i < n; i += 1) {
+    if (!dropped.includes(i)) keptIdx.push(i);
+  }
+  const verts = keptIdx.map((i) => [sibVerts[i][0], sibVerts[i][1]]);
+  const radii = keptIdx.map((i) => sibRadii[i] ?? 0);
+  const outCurves = [];
+  const outModes = [];
+  for (let k = 0; k < keptIdx.length; k += 1) {
+    const i = keptIdx[k];
+    const j = keptIdx[(k + 1) % keptIdx.length];
+    if (j === (i + 1) % n) {
+      outCurves.push(curves ? curves[i] ?? 0 : 0);
+      outModes.push(modes ? modes[i] ?? 'curve' : 'curve');
+    } else {
+      outCurves.push(0); // arête fusionnée à cheval sur l'envergure : re-couverte
+      outModes.push('curve');
+    }
+  }
+  return { verts, radii, curves: outCurves, modes: outModes, dropIndices: dropped, partial: true };
 }
 
 /**
@@ -1314,6 +1372,8 @@ export function computeRectShapeSiblingAdaptation(
       gap: (b) => b.x - right,
       perp: (b) => overlap(edited.y, bottom, b.y, b.y + b.h),
       rectEdge: 3,
+      corridor: (b) =>
+        corridorClear(b, right, b.x, Math.max(edited.y, b.y), Math.min(bottom, b.y + b.h)),
       corners: [
         [0, 1],
         [3, 2],
@@ -1324,6 +1384,8 @@ export function computeRectShapeSiblingAdaptation(
       gap: (b) => edited.x - (b.x + b.w),
       perp: (b) => overlap(edited.y, bottom, b.y, b.y + b.h),
       rectEdge: 1,
+      corridor: (b) =>
+        corridorClear(b, b.x + b.w, edited.x, Math.max(edited.y, b.y), Math.min(bottom, b.y + b.h)),
       corners: [
         [1, 0],
         [2, 3],
@@ -1334,6 +1396,8 @@ export function computeRectShapeSiblingAdaptation(
       gap: (b) => b.y - bottom,
       perp: (b) => overlap(edited.x, right, b.x, b.x + b.w),
       rectEdge: 0,
+      corridor: (b) =>
+        corridorClear(b, Math.max(edited.x, b.x), Math.min(right, b.x + b.w), bottom, b.y),
       corners: [
         [0, 3],
         [1, 2],
@@ -1344,6 +1408,8 @@ export function computeRectShapeSiblingAdaptation(
       gap: (b) => edited.y - (b.y + b.h),
       perp: (b) => overlap(edited.x, right, b.x, b.x + b.w),
       rectEdge: 2,
+      corridor: (b) =>
+        corridorClear(b, Math.max(edited.x, b.x), Math.min(right, b.x + b.w), b.y + b.h, edited.y),
       corners: [
         [3, 0],
         [2, 1],
@@ -1357,6 +1423,21 @@ export function computeRectShapeSiblingAdaptation(
   ];
   const inBox = (v) => v[0] >= -0.01 && v[0] <= 100.01 && v[1] >= -0.01 && v[1] <= 100.01;
 
+  // Couloir entre la case éditée et une voisine qui fait face (boîtes) : libre
+  // d'occupation par une autre case sur l'envergure commune ? Sert à laisser
+  // suivre une voisine éloignée (« même angle, écart conservé ») tout en
+  // gardant les rangées intermédiaires opaques — sinon une case de 3e rangée
+  // suivrait la déformation à travers celle du milieu.
+  const corridorClear = (b, x0, x1, y0, y1) => {
+    for (const p of panels) {
+      if (p.id === editedPanelId || p.id === b.id) continue;
+      if (Math.min(x1, p.x + p.w) - Math.max(x0, p.x) <= 0.5) continue;
+      if (Math.min(y1, p.y + p.h) - Math.max(y0, p.y) <= 0.5) continue;
+      return false;
+    }
+    return true;
+  };
+
   for (const b of panels) {
     if (b.id === editedPanelId) continue;
     const isPoly = Boolean(b.clipPolygon);
@@ -1369,8 +1450,23 @@ export function computeRectShapeSiblingAdaptation(
     // sibling's shape now carries the deformation, the followed edges are
     // flat, and corner radii stay per-vertex.
     const setVertexPatch = (newVerts, newCurves, newModes, newRadii, keepPoly = true) => {
-      entry.clipPolygon = keepPoly ? formatPolygonVertices(newVerts) : null;
-      entry.edgeCurves = newCurves;
+      // N'écrit qu'un patch réel : si les valeurs formatées sont identiques à
+      // l'état courant de la case, rien ne change (ré-application
+      // idempotente, sans patch parasite).
+      const nextPoly = keepPoly ? formatPolygonVertices(newVerts) : null;
+      const nextCurves = newCurves.map((v) => round1(v));
+      const sameCurves = JSON.stringify(entry.edgeCurves) === JSON.stringify(nextCurves);
+      const sameModes = JSON.stringify(entry.edgeModes) === JSON.stringify(newModes);
+      const sameRadii =
+        entry.perVertexRadii === true
+          ? formatVertexRadii(entry.cornerRadii) === formatVertexRadii(newRadii)
+          : formatCornerRadii(entry.cornerRadii) === formatCornerRadii(newRadii);
+      // L'entrée n'amorce clipPolygon qu'à la première écriture : avant,
+      // la référence est le poly courant du panel.
+      const samePoly = (entry.clipPolygon ?? b.clipPolygon ?? null) === nextPoly;
+      if (samePoly && sameCurves && sameModes && sameRadii) return;
+      entry.clipPolygon = nextPoly;
+      entry.edgeCurves = nextCurves;
       entry.edgeModes = newModes;
       entry.cornerRadii = newRadii;
       entry.perVertexRadii = true;
@@ -1381,8 +1477,13 @@ export function computeRectShapeSiblingAdaptation(
       const gap = dir.gap(b);
       // Negative gaps = the sibling already overlaps the edited panel; it is
       // kept in the band so shapes stay mirrored there too.
-      if (gap < -detectMax || gap > detectMax) continue;
+      if (gap < -detectMax) continue;
       if (!dir.perp(b)) continue;
+      // Beyond the canonical band, a facing sibling still follows the
+      // deformation (« même angle, écart conservé ») as long as no other panel
+      // occupies the corridor between the two boxes over their common span.
+      const inBand = gap <= detectMax;
+      if (!inBand && !dir.corridor(b)) continue;
 
       const editedIdx = facingEdge(dir.n);
       if (mirrorEdges && editedIdx >= 0) {
@@ -1401,37 +1502,86 @@ export function computeRectShapeSiblingAdaptation(
 
         // A box-derived polygon (one of our previous conversions) collapses
         // back to its box so re-following stays idempotent; hand-drawn
-        // polygons are edited in place.
+        // polygons are edited in place. The collapse is span-aware: knots
+        // outside the source chord's span belong to another deformation
+        // sharing this side and are kept — the re-follow then composes the
+        // translated profile with the preserved knots instead of wiping them.
         const dirAxis = Math.abs(dir.n[1]) > 0.5 ? 'h' : 'v';
+        const tangPage = dirAxis === 'h' ? 0 : 1;
+        const spanLo = Math.min(srcP0[tangPage], srcP1[tangPage]);
+        const spanHi = Math.max(srcP0[tangPage], srcP1[tangPage]);
+        // Nœuds hors de l'envergure de cette source : conservés seulement si
+        // une AUTRE case déformée les explique (une arête déformée d'elle qui
+        // fait face ici et couvre leur position) — sinon ce sont les nœuds
+        // périmés de cette source même (case déplacée) et l'effondrement
+        // reste complet pour que la conversion reparte de son box.
+        const explainers = [];
+        for (const o of panels) {
+          if (o.id === editedPanelId || o.id === b.id) continue;
+          const oVerts = o.clipPolygon
+            ? parsePolygonVertices(o.clipPolygon)
+            : RECT_EDGE_VERTS.map((e) => [e[0][0], e[0][1]]);
+          const oCurves = parseEdgeCurves(o.edgeCurves, oVerts.length);
+          for (let i = 0; i < oVerts.length; i += 1) {
+            if (Math.abs(oCurves[i]) <= 0.15) continue;
+            const a = oVerts[i];
+            const c2 = oVerts[(i + 1) % oVerts.length];
+            const dx = c2[0] - a[0];
+            const dy = c2[1] - a[1];
+            const len = Math.hypot(dx, dy) || 1;
+            const nx = dy / len;
+            const ny = -dx / len;
+            // L'arête déformée d'o pointe vers b (même direction que dir,
+            // qui va de la case éditée vers b) : c'est elle qui a créé la
+            // conversion dont le nœud porte la trace.
+            if (nx * dir.n[0] + ny * dir.n[1] < 0.5) continue;
+            const pa = [o.x + (a[0] * o.w) / 100, o.y + (a[1] * o.h) / 100];
+            const pc = [o.x + (c2[0] * o.w) / 100, o.y + (c2[1] * o.h) / 100];
+            const t0 = tangPage === 0 ? pa[0] : pa[1];
+            const t1 = tangPage === 0 ? pc[0] : pc[1];
+            explainers.push([Math.min(t0, t1), Math.max(t0, t1)]);
+          }
+        }
+        const keepTest = (v) => {
+          const c = dirAxis === 'h' ? b.x + (v[0] * b.w) / 100 : b.y + (v[1] * b.h) / 100;
+          if (c >= spanLo - 1 && c <= spanHi + 1) return false; // à cette source : effondré
+          return explainers.some(([lo, hi]) => c >= lo - 1 && c <= hi + 1);
+        };
         const sibCount = isPoly ? sibVerts.length : 4;
+        const sibCurvesRaw = parseEdgeCurves(b.edgeCurves, sibCount);
+        const sibModesRaw = parseEdgeModes(b.edgeModes, sibCount);
         const collapsed = isPoly
-          ? collapseBoxDerivedPoly(sibVerts, parseVertexRadii(b.cornerRadii, sibVerts.length), dirAxis)
+          ? collapseBoxDerivedPoly(
+              sibVerts,
+              parseVertexRadii(b.cornerRadii, sibVerts.length),
+              dirAxis,
+              { keepTest, curves: sibCurvesRaw, modes: sibModesRaw }
+            )
           : null;
         const frameVerts = collapsed
           ? collapsed.verts
           : isPoly
             ? sibVerts
             : RECT_EDGE_VERTS.map((e) => [e[0][0], e[0][1]]);
-        const frameCurves = collapsed ? [0, 0, 0, 0] : parseEdgeCurves(b.edgeCurves, sibCount);
-        const frameModes = collapsed
-          ? ['curve', 'curve', 'curve', 'curve']
-          : parseEdgeModes(b.edgeModes, sibCount);
+        const frameCurves = collapsed ? collapsed.curves : sibCurvesRaw;
+        const frameModes = collapsed ? collapsed.modes : sibModesRaw;
         const frameRadii = collapsed
           ? collapsed.radii
           : isPoly
             ? parseVertexRadii(b.cornerRadii, sibCount)
             : parseCornerRadii(b.cornerRadii);
 
-        // Sibling edges facing the deformed edge: the (collapsed) rect's
-        // cardinal edge, or every hand-drawn polygon edge whose page normal
-        // opposes dir and whose span overlaps the source chord.
+        // Sibling edges facing the deformed edge: the rect's cardinal edge,
+        // or every frame edge (hand-drawn poly, fully or partially collapsed)
+        // whose page normal opposes dir and whose span overlaps the source
+        // chord.
         const candidates = [];
-        if (collapsed || !isPoly) {
+        if (!isPoly) {
           const [lp0, lp1] = RECT_EDGE_VERTS[dir.rectEdge];
           candidates.push({ idx: dir.rectEdge, e: pageEdge(b, lp0, lp1), local: [lp0, lp1] });
         } else {
-          for (let ei = 0; ei < sibVerts.length; ei += 1) {
-            const e = pageEdge(b, sibVerts[ei], sibVerts[(ei + 1) % sibVerts.length]);
+          for (let ei = 0; ei < frameVerts.length; ei += 1) {
+            const e = pageEdge(b, frameVerts[ei], frameVerts[(ei + 1) % frameVerts.length]);
             if (e.n[0] * -dir.n[0] + e.n[1] * -dir.n[1] < 0.5) continue;
             const u0 = rawU(e.p0);
             const u1 = rawU(e.p1);
@@ -1439,7 +1589,7 @@ export function computeRectShapeSiblingAdaptation(
             candidates.push({
               idx: ei,
               e,
-              local: [sibVerts[ei], sibVerts[(ei + 1) % sibVerts.length]],
+              local: [frameVerts[ei], frameVerts[(ei + 1) % frameVerts.length]],
             });
           }
         }
@@ -1574,12 +1724,20 @@ export function computeRectShapeSiblingAdaptation(
         };
 
         // Flatten transition: previously-deformed edge now straight. Scalar
-        // mirrors revert to 0; box-derived conversions collapse back to the
-        // plain rectangle.
+        // mirrors revert to 0; box-derived conversions collapse back — fully
+        // to the plain rectangle when the side carried nothing else, or only
+        // the in-span portion when other conversions share the side (their
+        // knots outside the span are preserved).
         const restoreFollowed = () => {
           for (const cand of candidates) {
             if (collapsed) {
-              setVertexPatch(collapsed.verts, [0, 0, 0, 0], ['curve', 'curve', 'curve', 'curve'], collapsed.radii, false);
+              setVertexPatch(
+                collapsed.verts,
+                collapsed.curves,
+                collapsed.modes,
+                collapsed.radii,
+                collapsed.partial
+              );
             } else {
               setCurve(entry, cand.idx, 0);
               setMode(entry, cand.idx, 'curve');
@@ -1593,8 +1751,10 @@ export function computeRectShapeSiblingAdaptation(
           restoreFollowed();
         }
       }
-      // Corner mirroring stays between rectangles (polygons have no radii).
-      if (!isPoly && !editedIsPoly) {
+      // Corner mirroring stays between rectangles (polygons have no radii)
+      // and within the canonical band: far panels follow the deformation only,
+      // their glued corners make no sense at a distance.
+      if (inBand && !isPoly && !editedIsPoly) {
         for (const [sibCorner, editedCorner] of dir.corners) {
           setCorner(entry, sibCorner, mirrorCorner(radii[editedCorner]));
         }
@@ -1632,6 +1792,19 @@ export function computeOrphanedConversionRestores(
   const detectMax = Math.max(maxGap, GAP + 1.5);
   const overlap1D = (a1, a2, b1, b2) => Math.min(a2, b2) - Math.max(a1, b1) > 1.5;
 
+  // Même règle de visibilité que le suivi : au-delà de la bande canonique, une
+  // source déformée fait toujours face si le couloir entre les deux boîtes est
+  // libre sur leur envergure commune (aucune autre case entre les deux).
+  const corridorClear = (excludeA, excludeB, x0, x1, y0, y1) => {
+    for (const p of panels) {
+      if (p.id === excludeA.id || p.id === excludeB.id) continue;
+      if (Math.min(x1, p.x + p.w) - Math.max(x0, p.x) <= 0.5) continue;
+      if (Math.min(y1, p.y + p.h) - Math.max(y0, p.y) <= 0.5) continue;
+      return false;
+    }
+    return true;
+  };
+
   // True when o carries a deformed edge (|curve| > minDepth) whose outward
   // normal faces nrm — the edge that would have created the conversion.
   const hasDeformedEdgeToward = (o, nrm) => {
@@ -1661,11 +1834,15 @@ export function computeOrphanedConversionRestores(
         nrm: [0, 1],
         gap: (o, s) => s.y - (o.y + o.h),
         perp: (o, s) => overlap1D(o.x, o.x + o.w, s.x, s.x + s.w),
+        corridor: (o, s) =>
+          corridorClear(o, s, Math.max(o.x, s.x), Math.min(o.x + o.w, s.x + s.w), o.y + o.h, s.y),
       },
       {
         nrm: [0, -1],
         gap: (o, s) => o.y - (s.y + s.h),
         perp: (o, s) => overlap1D(o.x, o.x + o.w, s.x, s.x + s.w),
+        corridor: (o, s) =>
+          corridorClear(o, s, Math.max(o.x, s.x), Math.min(o.x + o.w, s.x + s.w), s.y + s.h, o.y),
       },
     ],
     v: [
@@ -1673,11 +1850,15 @@ export function computeOrphanedConversionRestores(
         nrm: [1, 0],
         gap: (o, s) => s.x - (o.x + o.w),
         perp: (o, s) => overlap1D(o.y, o.y + o.h, s.y, s.y + s.h),
+        corridor: (o, s) =>
+          corridorClear(o, s, o.x + o.w, s.x, Math.max(o.y, s.y), Math.min(o.y + o.h, s.y + s.h)),
       },
       {
         nrm: [-1, 0],
         gap: (o, s) => o.x - (s.x + s.w),
         perp: (o, s) => overlap1D(o.y, o.y + o.h, s.y, s.y + s.h),
+        corridor: (o, s) =>
+          corridorClear(o, s, s.x + s.w, o.x, Math.max(o.y, s.y), Math.min(o.y + o.h, s.y + s.h)),
       },
     ],
   };
@@ -1709,8 +1890,9 @@ export function computeOrphanedConversionRestores(
       for (const o of panels) {
         if (o.id === s.id) continue;
         const gap = spec.gap(o, s);
-        if (gap < -detectMax || gap > detectMax) continue;
+        if (gap < -detectMax) continue;
         if (!spec.perp(o, s)) continue;
+        if (gap > detectMax && !spec.corridor(o, s)) continue;
         if (hasDeformedEdgeToward(o, spec.nrm)) {
           faced = true;
           break;

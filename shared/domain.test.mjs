@@ -670,6 +670,79 @@ test('excroissance en pointe : les deux cases du dessous suivent la case déform
   assert.ok(Math.abs(gapAtApex - 1.5) < 0.15, `gouttière constante à l'apex: ${gapAtApex}`);
 });
 
+test('excroissance lointaine : la case au-dessous suit à travers un grand écart (couloir libre)', () => {
+  // Géométrie réelle de la planche : la petite case 7 (pointe bas 12) surplombe
+  // la case 6 d'environ 20 — hors bande canonique (6,5). Aucune case entre les
+  // deux : la case 6 suit avec le même angle, son écart conservé — plat avant
+  // la corde, pente exactement parallèle à la pointe, plat après.
+  const panels = [
+    { id: 'case4', x: 15.8, y: 47.3, w: 51.1, h: 31.1, edgeCurves: '[0,0,25,0]' },
+    { id: 'src', x: 74.6, y: 37.5, w: 25.4, h: 22.3 },
+    { id: 'far', x: 50.8, y: 79.9, w: 49.2, h: 20.1 },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(panels, 'src', [0, 0, 12, 0], [0, 0, 0, 0], {
+    fixedGap: true,
+    gapPct: 1.5,
+    edgeModes: ['curve', 'curve', 'peak', 'curve'],
+  });
+  const far = updates.find((u) => u.id === 'far');
+  assert.ok(far, 'la case lointaine suit la déformation');
+  assert.equal(far.patch.clipPolygon, '0 0, 48.4 0, 74.2 14.2, 100 0, 100 100, 0 100');
+  assert.equal(JSON.parse(far.patch.edgeCurves).every((c) => c === 0), true);
+  // Case 4, hors du couloir (à gauche de la corde) : aucune adaptation croisée.
+  assert.equal(updates.find((u) => u.id === 'case4'), undefined);
+});
+
+test('excroissance lointaine occluse : la case intercalée bloque le suivi', () => {
+  // Une case du milieu occupe le couloir : la case lointaine ne doit pas
+  // suivre la déformation à travers elle (c'est la case du milieu qui commande
+  // désormais l'espace) ; la case du milieu, elle, suit normalement.
+  const panels = [
+    { id: 'src', x: 0, y: 0, w: 50, h: 20 },
+    { id: 'mid', x: 0, y: 22, w: 50, h: 10 },
+    { id: 'far', x: 0, y: 60, w: 50, h: 30 },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(panels, 'src', [0, 0, 12, 0], [0, 0, 0, 0], {
+    fixedGap: true,
+  });
+  assert.equal(updates.find((u) => u.id === 'far'), undefined);
+  assert.ok(updates.find((u) => u.id === 'mid'), 'la case intercalée, elle, suit');
+});
+
+test('deux excroissances sur un même côté : la conversion se compose au lieu d\'écraser', () => {
+  // La case du bas porte déjà la conversion du V bas de la case 4 (v, sa
+  // diagonale haut-gauche) ; la pointe bas de la case 7 (src), plus loin à
+  // droite et à grande distance, doit s'y COMPOSER : la diagonale de v est
+  // conservée, le V de src est traduit à son écart, et l'aplatissement de
+  // src ne retire que sa propre contribution.
+  const panels = [
+    { id: 'src', x: 65, y: 37.5, w: 35, h: 22.3, edgeCurves: '[0,0,20,25]', edgeModes: '["curve","curve","peak","curve"]', cornerRadii: '[0,12,12,0]' },
+    { id: 'v', x: 12.4, y: 46.3, w: 51.1, h: 31.1, edgeCurves: '[0,-0.2,-3.7,0,25,0]', edgeModes: '["curve","curve","curve","curve","peak","curve"]', cornerRadii: '[0,0,0,0,0,0]', clipPolygon: '0 0, 86.6 0, 86 7.6, 100 43.4, 100 100, 0 100' },
+    { id: 'b', x: 50.8, y: 78.9, w: 49.2, h: 21.1, edgeCurves: '[0,0,0,0,0]', edgeModes: '["curve","curve","curve","curve","curve"]', cornerRadii: '[0,0,0,0,0]', clipPolygon: '0 24.2, 25.8 0, 100 0, 100 100, 0 100' },
+  ];
+  const opts = { fixedGap: true, edgeModes: ['curve', 'curve', 'peak', 'curve'], prevCurves: [0, 0, 20, 25] };
+  const updates = computeRectShapeSiblingAdaptation(panels, 'src', [0, 0, 20, 25], [0, 12, 12, 0], opts);
+  const b = updates.find((u) => u.id === 'b');
+  assert.ok(b, 'la case au-dessous suit la pointe lointaine');
+  assert.equal(b.patch.clipPolygon, '0 24.2, 25.8 0, 28.9 0, 64.4 27.2, 100 0, 100 100, 0 100');
+  assert.equal(updates.find((u) => u.id === 'v'), undefined, 'la case source du V ne reçoit aucun patch parasite');
+  // Ré-application à l'état obtenu : idempotence, aucun patch.
+  const panels2 = panels.map((p) => (p.id === 'b' ? { ...p, ...b.patch } : p));
+  const updates2 = computeRectShapeSiblingAdaptation(panels2, 'src', [0, 0, 20, 25], [0, 12, 12, 0], opts);
+  assert.equal(updates2.length, 0, 'ré-application sans patch');
+  // Aplatissement de la pointe : seule la contribution de src part, celle de v reste.
+  const updates3 = computeRectShapeSiblingAdaptation(
+    panels2.map((p) => (p.id === 'src' ? { ...p, edgeCurves: '[0,0,0,25]' } : p)),
+    'src',
+    [0, 0, 0, 25],
+    [0, 12, 12, 0],
+    { fixedGap: true, edgeModes: ['curve', 'curve', 'peak', 'curve'], prevCurves: [0, 0, 20, 25] }
+  );
+  const b3 = updates3.find((u) => u.id === 'b');
+  assert.ok(b3, 'l\'aplatissement restitue le côté');
+  assert.equal(b3.patch.clipPolygon, '0 24.2, 25.8 0, 100 0, 100 100, 0 100');
+});
+
 test('déplacement de la case déformée : les conversions suivent la nouvelle position', () => {
   // Les deux cases du dessous sont déjà converties (état stocké) ; la case 4
   // est déplacée de (+4,4 ; +1,9) — chevauchement léger de la corde. Chaque
@@ -727,7 +800,15 @@ test('computeOrphanedConversionRestores rend son rectangle à la conversion orph
     cornerRadii: '[0,0,0,0,12,0]',
   };
   const farSource = { id: 'src', x: 0, y: 10, w: 49.3, h: 20, edgeCurves: '[0,0,13.1,0]' };
-  const restores = computeOrphanedConversionRestores([converted, farSource], {});
+  // Source lointaine mais couloir libre : la conversion reste légitime
+  // (« même angle, écart conservé » vaut aussi à grande distance).
+  const keptFar = computeOrphanedConversionRestores([converted, farSource], {});
+  assert.equal(keptFar.length, 0);
+  // Une case intercalée occulte la source lointaine : la conversion devient
+  // orpheline (la case du milieu commande désormais ce bord) et redevient
+  // un rectangle.
+  const blocker = { id: 'blk', x: 0, y: 40, w: 49.3, h: 20 };
+  const restores = computeOrphanedConversionRestores([converted, farSource, blocker], {});
   assert.equal(restores.length, 1);
   assert.equal(restores[0].id, 'left');
   assert.equal(restores[0].patch.clipPolygon, null);

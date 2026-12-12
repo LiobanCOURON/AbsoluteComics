@@ -24,6 +24,7 @@ import {
   parseEdgeCurves,
   parseEdgeModes,
   parsePolygonVertices,
+  parseVertexRadii,
   resolveCornerShapeRect,
   setEdgeInclinationDeg,
   snapAngleTo45,
@@ -1106,10 +1107,11 @@ function updateLiveShapeInDom(
     const verts = vertices || parsePolygonVertices(panel.clipPolygon);
     const curves = edgeCurves || parseEdgeCurves(panel.edgeCurves, verts.length);
     const modes = parseEdgeModes(edgeModes ?? panel.edgeModes, verts.length);
+    const vertRadii = parseVertexRadii(radii, verts.length);
     activeVerts = verts;
     activeCurves = curves;
-    path01 = buildPanelSvgPathData(verts, curves, 1, 1, modes);
-    path100 = buildPanelSvgPathData(verts, curves, 100, 100, modes);
+    path01 = buildPanelSvgPathData(verts, curves, 1, 1, modes, vertRadii);
+    path100 = buildPanelSvgPathData(verts, curves, 100, 100, modes, vertRadii);
   } else {
     // Rounded corners and curved/peaked edges render together: an edge
     // excroissance works on a rounded panel too, and corner drags keep the
@@ -1197,6 +1199,10 @@ function applyLiveSiblingUpdate(container, pagePanels, update) {
   const panel = pagePanels.find((p) => p.id === update.id);
   if (!panelEl || !panel) return;
   const patch = update.patch || {};
+  // A conversion patch (rect -> box-derived polygon) must switch the live
+  // preview to the polygon branch immediately.
+  const effective =
+    patch.clipPolygon !== undefined ? { ...panel, clipPolygon: patch.clipPolygon } : panel;
   if (
     patch.x !== undefined ||
     patch.y !== undefined ||
@@ -1218,13 +1224,17 @@ function applyLiveSiblingUpdate(container, pagePanels, update) {
       : parseEdgeCurves(panel.edgeCurves, verts.length);
   const radii =
     patch.cornerRadii !== undefined
-      ? parseCornerRadii(patch.cornerRadii)
-      : parseCornerRadii(panel.cornerRadii);
+      ? panel.clipPolygon || patch.clipPolygon
+        ? parseVertexRadii(patch.cornerRadii, verts.length)
+        : parseCornerRadii(patch.cornerRadii)
+      : panel.clipPolygon
+        ? parseVertexRadii(panel.cornerRadii, verts.length)
+        : parseCornerRadii(panel.cornerRadii);
   const modes =
     patch.edgeModes !== undefined
       ? parseEdgeModes(patch.edgeModes, verts.length)
       : parseEdgeModes(panel.edgeModes, verts.length);
-  updateLiveShapeInDom(container, panel, verts, curves, radii, modes);
+  updateLiveShapeInDom(container, effective, verts, curves, radii, modes);
 }
 
 function bindBoardEvents(

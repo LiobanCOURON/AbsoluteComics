@@ -181,6 +181,41 @@ export function formatCornerRadii(radii = []) {
   return JSON.stringify(parseCornerRadii(radii));
 }
 
+/**
+ * Per-vertex corner radii for polygons (a converted rectangle keeps its
+ * rounded corners: one entry per vertex, 0 = sharp). Pads/truncates to the
+ * vertex count; negative (forward) values are meaningless on a polygon and
+ * are read as their absolute inward cut.
+ */
+export function parseVertexRadii(cornerRadiiJson, vertexCount = 4) {
+  let arr = [];
+  if (Array.isArray(cornerRadiiJson)) {
+    arr = cornerRadiiJson;
+  } else if (typeof cornerRadiiJson === 'string' && cornerRadiiJson.trim()) {
+    try {
+      const parsed = JSON.parse(cornerRadiiJson);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = [];
+    }
+  }
+  const out = [];
+  for (let i = 0; i < vertexCount; i += 1) {
+    const val = Number(arr[i] ?? 0);
+    out.push(Number.isFinite(val) ? round1(clamp(Math.abs(val), 0, 40)) : 0);
+  }
+  return out;
+}
+
+/** Length-preserving serializer for per-vertex radii arrays. */
+export function formatVertexRadii(radii = []) {
+  const out = radii.map((r) => {
+    const val = Number(r);
+    return Number.isFinite(val) ? round1(clamp(val, -40, 40)) : 0;
+  });
+  return JSON.stringify(out.length ? out : [0, 0, 0, 0]);
+}
+
 export function hasCornerRadii(panel) {
   return parseCornerRadii(panel?.cornerRadii).some((r) => Math.abs(r) > 0.2);
 }
@@ -370,7 +405,8 @@ export function buildPanelShapeSvgPathData(panel, width = 100, height = 100) {
       parseEdgeCurves(panel.edgeCurves, verts.length),
       width,
       height,
-      parseEdgeModes(panel.edgeModes, verts.length)
+      parseEdgeModes(panel.edgeModes, verts.length),
+      parseVertexRadii(panel.cornerRadii, verts.length)
     );
   }
   return buildRectShapePathData(panel?.cornerRadii, panel?.edgeCurves, panel?.edgeModes, width, height);
@@ -449,34 +485,124 @@ export function computeEdgeGeometry(p0, p1, curveOffset = 0, scaleX = 1, scaleY 
   return { x0, y0, x1, y1, mx, my, hx, hy, cx, cy, nx, ny };
 }
 
-export function buildPanelSvgPathData(vertices, edgeCurves, width = 100, height = 100, edgeModes = null) {
-  if (!vertices || vertices.length < 3) return '';
+/**
+ * Segment builder for oblique polygons: per-vertex inward corner rounding
+ * (kappa bezier, like the rect builder) combined with per-edge curves/peaks
+ * applied to the chords between the cut points. Segment scale matches
+ * buildRectShapeSegments (same { type, x, y, ... } shape).
+ */
+export function buildPolygonShapeSegments(verts, edgeCurves, edgeModes, cornerRadii, width = 100, height = 100) {
+  const n = verts.length;
+  if (!verts || n < 3) return [];
+  const curves = parseEdgeCurves(edgeCurves, n);
+  const modes = parseEdgeModes(edgeModes, n);
+  const radii = parseVertexRadii(cornerRadii, n);
   const scaleX = width / 100;
   const scaleY = height / 100;
-  const curves = parseEdgeCurves(edgeCurves, vertices.length);
-  const modes = parseEdgeModes(edgeModes, vertices.length);
-  const parts = [];
-  for (let i = 0; i < vertices.length; i += 1) {
-    const p0 = vertices[i];
-    const p1 = vertices[(i + 1) % vertices.length];
-    const g = computeEdgeGeometry(p0, p1, curves[i], scaleX, scaleY);
-    if (i === 0) {
-      parts.push(`M ${g.x0.toFixed(2)} ${g.y0.toFixed(2)}`);
-    }
-    if (Math.abs(curves[i]) > 0.15) {
-      if (modes[i] === 'peak') {
-        // "Droit" : deux segments droits se rejoignent à la pointe déplacée.
-        parts.push(`L ${g.hx.toFixed(2)} ${g.hy.toFixed(2)}`);
-        parts.push(`L ${g.x1.toFixed(2)} ${g.y1.toFixed(2)}`);
-      } else {
-        parts.push(`Q ${g.cx.toFixed(2)} ${g.cy.toFixed(2)} ${g.x1.toFixed(2)} ${g.y1.toFixed(2)}`);
-      }
+  const k = 0.5522847498;
+  const P = (v) => [v[0] * scaleX, v[1] * scaleY];
+
+  // Cut distance of vertex i along its two adjacent edges (page units): the
+  // radius follows the edge direction (r·scaleX on horizontal runs,
+  // r·scaleY on vertical ones), clamped to half of each adjacent edge.
+  const cutFor = (i) => {
+    if (radii[i] < 0.15) return 0;
+    const prev = verts[(i - 1 + n) % n];
+    const cur = verts[i];
+    const next = verts[(i + 1) % n];
+    const inLen = Math.hypot((cur[0] - prev[0]) * scaleX, (cur[1] - prev[1]) * scaleY) || 1;
+    const outLen = Math.hypot((next[0] - cur[0]) * scaleX, (next[1] - cur[1]) * scaleY) || 1;
+    const dxp = (next[0] - cur[0]) * scaleX;
+    const dyp = (next[1] - cur[1]) * scaleY;
+    const outPageLen = Math.hypot(dxp, dyp) || 1;
+    const dirScale = (Math.abs(dxp) / outPageLen) * scaleX + (Math.abs(dyp) / outPageLen) * scaleY;
+    return Math.min(radii[i] * dirScale, inLen / 2, outLen / 2);
+  };
+  const along = (from, to, dist) => {
+    const f = P(from);
+    const t = P(to);
+    const l = Math.hypot(t[0] - f[0], t[1] - f[1]) || 1;
+    return [f[0] + ((t[0] - f[0]) * dist) / l, f[1] + ((t[1] - f[1]) * dist) / l];
+  };
+
+  const entry = new Array(n);
+  const exit = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const c = cutFor(i);
+    if (c <= 0) {
+      entry[i] = P(verts[i]);
+      exit[i] = P(verts[i]);
     } else {
-      parts.push(`L ${g.x1.toFixed(2)} ${g.y1.toFixed(2)}`);
+      entry[i] = along(verts[i], verts[(i - 1 + n) % n], c);
+      exit[i] = along(verts[i], verts[(i + 1) % n], c);
     }
   }
-  parts.push('Z');
-  return parts.join(' ');
+
+  const segs = [];
+  segs.push({ type: 'M', x: exit[0][0], y: exit[0][1] });
+  for (let i = 0; i < n; i += 1) {
+    const j = (i + 1) % n;
+    const a = exit[i];
+    const b = entry[j];
+    // Deformed edge between the cut points (same bulge model as rects).
+    const curve = curves[i];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = dy / len;
+    const ny = -dx / len;
+    const bulge = curve * ((scaleX + scaleY) / 2);
+    if (Math.abs(curve) > 0.15) {
+      const apex = [a[0] + dx / 2 + nx * bulge, a[1] + dy / 2 + ny * bulge];
+      if (modes[i] === 'peak') {
+        segs.push({ type: 'L', x: apex[0], y: apex[1] });
+        segs.push({ type: 'L', x: b[0], y: b[1] });
+      } else {
+        segs.push({
+          type: 'Q',
+          cx: a[0] + dx / 2 + nx * bulge * 2,
+          cy: a[1] + dy / 2 + ny * bulge * 2,
+          x: b[0],
+          y: b[1],
+        });
+      }
+    } else {
+      segs.push({ type: 'L', x: b[0], y: b[1] });
+    }
+    // Rounded corner at j (inward cut): tangent in = toward the corner along
+    // the incoming edge; tangent out = away from the corner along the next.
+    if (cutFor(j) > 0) {
+      const inDir = [P(verts[j])[0] - a[0], P(verts[j])[1] - a[1]];
+      const inLen = Math.hypot(inDir[0], inDir[1]) || 1;
+      const outDir = [exit[j][0] - entry[j][0], exit[j][1] - entry[j][1]];
+      const outLen = Math.hypot(outDir[0], outDir[1]) || 1;
+      segs.push({
+        type: 'C',
+        c1x: b[0] + (inDir[0] / inLen) * cutFor(j) * k,
+        c1y: b[1] + (inDir[1] / inLen) * cutFor(j) * k,
+        c2x: entry[j][0] + (outDir[0] / outLen) * cutFor(j) * k,
+        c2y: entry[j][1] + (outDir[1] / outLen) * cutFor(j) * k,
+        x: exit[j][0],
+        y: exit[j][1],
+      });
+    }
+  }
+  return segs;
+}
+
+export function buildPanelSvgPathData(vertices, edgeCurves, width = 100, height = 100, edgeModes = null, cornerRadii = null) {
+  const segs = buildPolygonShapeSegments(vertices, edgeCurves, edgeModes, cornerRadii, width, height);
+  const f = (v) => v.toFixed(2);
+  return (
+    segs
+      .map((s) => {
+        if (s.type === 'M') return `M ${f(s.x)} ${f(s.y)}`;
+        if (s.type === 'L') return `L ${f(s.x)} ${f(s.y)}`;
+        if (s.type === 'Q') return `Q ${f(s.cx)} ${f(s.cy)} ${f(s.x)} ${f(s.y)}`;
+        return `C ${f(s.c1x)} ${f(s.c1y)} ${f(s.c2x)} ${f(s.c2y)} ${f(s.x)} ${f(s.y)}`;
+      })
+      .join(' ') + ' Z'
+  );
 }
 
 export function pointInPolygon(px, py, polygon) {
@@ -973,7 +1099,14 @@ export function computeRectShapeSiblingAdaptation(
   editedPanelId,
   newCurves,
   newCornerRadii,
-  { fixedGap = true, gapPct = FIXED_GAP_PCT, maxGap = 6.5, edgeModes = null, mirrorEdges = true } = {}
+  {
+    fixedGap = true,
+    gapPct = FIXED_GAP_PCT,
+    maxGap = 6.5,
+    edgeModes = null,
+    mirrorEdges = true,
+    prevCurves = null,
+  } = {}
 ) {
   if (!fixedGap) return [];
   const detectMax = Math.max(maxGap, resolveFixedGapPct(gapPct) + 1.5);
@@ -985,13 +1118,14 @@ export function computeRectShapeSiblingAdaptation(
   const right = edited.x + edited.w;
   const bottom = edited.y + edited.h;
 
-  const getCurrent = (b, count = 4) => {
+  const getCurrent = (b, count = 4, perVertexRadii = false) => {
     if (!updates.has(b.id)) {
       updates.set(b.id, {
         id: b.id,
         edgeCurves: parseEdgeCurves(b.edgeCurves, count),
         edgeModes: parseEdgeModes(b.edgeModes, count),
-        cornerRadii: parseCornerRadii(b.cornerRadii),
+        cornerRadii: perVertexRadii ? parseVertexRadii(b.cornerRadii, count) : parseCornerRadii(b.cornerRadii),
+        perVertexRadii,
         changed: false,
       });
     }
@@ -1037,10 +1171,6 @@ export function computeRectShapeSiblingAdaptation(
     const len = Math.hypot(dx, dy) || 1;
     return [dy / len, -dx / len];
   };
-  const pageMid = (panel, local0, local1) => [
-    panel.x + ((local0[0] + local1[0]) / 2) * (panel.w / 100),
-    panel.y + ((local0[1] + local1[1]) / 2) * (panel.h / 100),
-  ];
 
   // Page-space geometry of one edge: endpoints, outward unit normal and the
   // pixel depth of a curve value. The rendered bulge is curve × (w+h)/200
@@ -1049,11 +1179,16 @@ export function computeRectShapeSiblingAdaptation(
   const pageEdge = (panel, p0, p1) => {
     const sx = panel.w / 100;
     const sy = panel.h / 100;
-    const dx = (p1[0] - p0[0]) * sx;
-    const dy = (p1[1] - p0[1]) * sy;
+    const P = (v) => [panel.x + v[0] * sx, panel.y + v[1] * sy];
+    const pp0 = P(p0);
+    const pp1 = P(p1);
+    const dx = pp1[0] - pp0[0];
+    const dy = pp1[1] - pp0[1];
     const len = Math.hypot(dx, dy) || 1;
     return {
-      mid: pageMid(panel, p0, p1),
+      p0: pp0,
+      p1: pp1,
+      mid: [(pp0[0] + pp1[0]) / 2, (pp0[1] + pp1[1]) / 2],
       n: [dy / len, -dx / len],
       bulgeScale: (sx + sy) / 2,
     };
@@ -1077,6 +1212,63 @@ export function computeRectShapeSiblingAdaptation(
     ],
   ];
 
+  // Classifies a polygon sibling as "box-derived" (one of our conversions):
+  // every vertex is an exact box corner except a contiguous run that (a)
+  // keeps the tangential coordinate of a corner of the side facing the edited
+  // panel (displaced corners) or (b) is the single inserted breakpoint.
+  // Returns the collapsed 4-corner state (verts + per-vertex radii picked
+  // from the corner vertices) or null when the polygon is hand-drawn.
+  const collapseBoxDerivedPoly = (sibVerts, sibRadii, dirAxis) => {
+    const n = sibVerts.length;
+    const CORNERS = [
+      [0, 0],
+      [100, 0],
+      [100, 100],
+      [0, 100],
+    ];
+    const tang = dirAxis === 'h' ? 0 : 1; // tangential coordinate on the facing side
+    const isCorner = (v) => CORNERS.find((c) => Math.abs(v[0] - c[0]) <= 0.6 && Math.abs(v[1] - c[1]) <= 0.6) || null;
+    const marks = sibVerts.map(isCorner);
+    const run = [];
+    marks.forEach((m, i) => {
+      if (!m) run.push(i);
+    });
+    if (run.length === 0) {
+      return { verts: sibVerts.map((v) => [v[0], v[1]]), radii: sibRadii.slice(0, 4), dropIndices: [] };
+    }
+    if (run.length > 3) return null;
+    // Contiguity within the run (cyclic vertex order, no wrap check between
+    // the run's last element and its first).
+    for (let k = 0; k + 1 < run.length; k += 1) {
+      if ((run[k] + 1) % n !== run[k + 1]) return null;
+    }
+    let breakpoints = 0;
+    for (const i of run) {
+      const v = sibVerts[i];
+      const t = v[tang];
+      const atEnd = Math.abs(t) <= 0.6 || Math.abs(t - 100) <= 0.6;
+      if (!atEnd) {
+        breakpoints += 1;
+        if (breakpoints > 1) return null;
+      }
+    }
+    // Rebuild the 4 corners in cyclic order, skipping the run (displaced
+    // corners re-collapsing to their corner, breakpoint dropped) and re-derive
+    // radii from the corner vertices when present.
+    const collapsed = [];
+    const radii = [0, 0, 0, 0];
+    for (let i = 0; i < n; i += 1) {
+      if (run.includes(i)) continue;
+      const c = marks[i];
+      const ci = CORNERS.indexOf(c);
+      collapsed.push(ci);
+      radii[ci] = sibRadii[i] ?? 0;
+    }
+    if (collapsed.length !== [...new Set(collapsed)].length || collapsed.length < 3) return null;
+    const verts = CORNERS.map((c) => [c[0], c[1]]);
+    return { verts, radii, dropIndices: run };
+  };
+
   // The edited edge facing one cardinal direction: exact for rectangles,
   // dominant normal (longest edge wins ties) for polygons.
   const facingEdge = (dir) => {
@@ -1092,24 +1284,6 @@ export function computeRectShapeSiblingAdaptation(
         best = i;
         bestDot = Math.max(bestDot, dot);
         bestLen = len;
-      }
-    }
-    return best;
-  };
-
-  // Mirror target on a polygon sibling: its edge facing back toward the
-  // edited panel (normal opposing dir), the one nearest the edited edge.
-  const facingBackEdge = (sibVerts, dir, refMid, sibling) => {
-    let best = -1;
-    let bestDist = Infinity;
-    for (let i = 0; i < sibVerts.length; i += 1) {
-      const n = edgeNormal(sibVerts[i], sibVerts[(i + 1) % sibVerts.length]);
-      if (n[0] * -dir[0] + n[1] * -dir[1] < 0.5) continue;
-      const mid = pageMid(sibling, sibVerts[i], sibVerts[(i + 1) % sibVerts.length]);
-      const dist = Math.hypot(mid[0] - refMid[0], mid[1] - refMid[1]);
-      if (dist < bestDist) {
-        bestDist = dist;
-        best = i;
       }
     }
     return best;
@@ -1161,13 +1335,31 @@ export function computeRectShapeSiblingAdaptation(
     },
   ];
 
+  const pageToLocal = (panel, pt) => [
+    ((pt[0] - panel.x) * 100) / panel.w,
+    ((pt[1] - panel.y) * 100) / panel.h,
+  ];
+  const inBox = (v) => v[0] >= -0.01 && v[0] <= 100.01 && v[1] >= -0.01 && v[1] <= 100.01;
+
   for (const b of panels) {
     if (b.id === editedPanelId) continue;
     const isPoly = Boolean(b.clipPolygon);
     const sibVerts = isPoly ? parsePolygonVertices(b.clipPolygon) : null;
-    const entry = getCurrent(b, isPoly ? sibVerts.length : 4);
+    const entry = getCurrent(b, isPoly ? sibVerts.length : 4, isPoly);
     const bRight = b.x + b.w;
     const bBottom = b.y + b.h;
+
+    // Writes a vertex-level patch (excroissance following or restore): the
+    // sibling's shape now carries the deformation, the followed edges are
+    // flat, and corner radii stay per-vertex.
+    const setVertexPatch = (newVerts, newCurves, newModes, newRadii, keepPoly = true) => {
+      entry.clipPolygon = keepPoly ? formatPolygonVertices(newVerts) : null;
+      entry.edgeCurves = newCurves;
+      entry.edgeModes = newModes;
+      entry.cornerRadii = newRadii;
+      entry.perVertexRadii = true;
+      entry.changed = true;
+    };
 
     for (const dir of DIRS) {
       const gap = dir.gap(b);
@@ -1178,23 +1370,178 @@ export function computeRectShapeSiblingAdaptation(
 
       const editedIdx = facingEdge(dir.n);
       if (mirrorEdges && editedIdx >= 0) {
-        const refMid = pageMid(edited, verts[editedIdx], verts[(editedIdx + 1) % verts.length]);
-        const target = isPoly ? facingBackEdge(sibVerts, dir.n, refMid, b) : dir.rectEdge;
-        if (target >= 0) {
-          const a = pageEdge(edited, verts[editedIdx], verts[(editedIdx + 1) % verts.length]);
-          const [bp0, bp1] = isPoly
-            ? [sibVerts[target], sibVerts[(target + 1) % sibVerts.length]]
-            : RECT_EDGE_VERTS[target];
-          const s = pageEdge(b, bp0, bp1);
-          // Mirror in page space: the sibling's displaced midpoint must sit
-          // where the edited edge's bulge lands (translated across the
-          // gutter), so the two curves stay parallel with a constant gap.
-          // The scalar stored on the sibling is resolved along its own
-          // outward normal, scaled by its own bulgeScale.
-          const facing = a.n[0] * s.n[0] + a.n[1] * s.n[1];
-          const mirrored = facing * curves[editedIdx] * a.bulgeScale;
-          setCurve(entry, target, clamp(mirrored / s.bulgeScale, -28, 28));
-          setMode(entry, target, modes[editedIdx]);
+        const srcCurve = curves[editedIdx];
+        const srcMode = modes[editedIdx];
+        const prevArr = parseEdgeCurves(prevCurves ?? edited.edgeCurves, verts.length);
+        const src = pageEdge(edited, verts[editedIdx], verts[(editedIdx + 1) % verts.length]);
+        const depth = srcCurve * src.bulgeScale; // signed apex depth, page units
+        const srcP0 = src.p0;
+        const srcP1 = src.p1;
+        const sLen = Math.hypot(srcP1[0] - srcP0[0], srcP1[1] - srcP0[1]) || 1;
+        const uh = [(srcP1[0] - srcP0[0]) / sLen, (srcP1[1] - srcP0[1]) / sLen];
+        const rawU = (pt) => ((pt[0] - srcP0[0]) * uh[0] + (pt[1] - srcP0[1]) * uh[1]) / sLen;
+        const heightAt = (u) =>
+          srcMode === 'peak' ? depth * (1 - Math.abs(2 * u - 1)) : depth * 4 * u * (1 - u);
+
+        // A box-derived polygon (one of our previous conversions) collapses
+        // back to its box so re-following stays idempotent; hand-drawn
+        // polygons are edited in place.
+        const dirAxis = Math.abs(dir.n[1]) > 0.5 ? 'h' : 'v';
+        const sibCount = isPoly ? sibVerts.length : 4;
+        const collapsed = isPoly
+          ? collapseBoxDerivedPoly(sibVerts, parseVertexRadii(b.cornerRadii, sibVerts.length), dirAxis)
+          : null;
+        const frameVerts = collapsed
+          ? collapsed.verts
+          : isPoly
+            ? sibVerts
+            : RECT_EDGE_VERTS.map((e) => [e[0][0], e[0][1]]);
+        const frameCurves = collapsed ? [0, 0, 0, 0] : parseEdgeCurves(b.edgeCurves, sibCount);
+        const frameModes = collapsed
+          ? ['curve', 'curve', 'curve', 'curve']
+          : parseEdgeModes(b.edgeModes, sibCount);
+        const frameRadii = collapsed
+          ? collapsed.radii
+          : isPoly
+            ? parseVertexRadii(b.cornerRadii, sibCount)
+            : parseCornerRadii(b.cornerRadii);
+
+        // Sibling edges facing the deformed edge: the (collapsed) rect's
+        // cardinal edge, or every hand-drawn polygon edge whose page normal
+        // opposes dir and whose span overlaps the source chord.
+        const candidates = [];
+        if (collapsed || !isPoly) {
+          const [lp0, lp1] = RECT_EDGE_VERTS[dir.rectEdge];
+          candidates.push({ idx: dir.rectEdge, e: pageEdge(b, lp0, lp1), local: [lp0, lp1] });
+        } else {
+          for (let ei = 0; ei < sibVerts.length; ei += 1) {
+            const e = pageEdge(b, sibVerts[ei], sibVerts[(ei + 1) % sibVerts.length]);
+            if (e.n[0] * -dir.n[0] + e.n[1] * -dir.n[1] < 0.5) continue;
+            const u0 = rawU(e.p0);
+            const u1 = rawU(e.p1);
+            if (Math.min(Math.max(u0, u1), 1) - Math.max(Math.min(u0, u1), 0) < 0.02) continue;
+            candidates.push({
+              idx: ei,
+              e,
+              local: [sibVerts[ei], sibVerts[(ei + 1) % sibVerts.length]],
+            });
+          }
+        }
+
+        // Applies the translated source profile to one facing sibling edge.
+        const followEdge = (cand) => {
+          const e = cand.e;
+          const u0r = rawU(e.p0);
+          const u1r = rawU(e.p1);
+          const lo = Math.min(u0r, u1r);
+          const hi = Math.max(u0r, u1r);
+          if (Math.min(hi, 1) - Math.max(lo, 0) < 0.02) return;
+          // Slanted facing edges (not nearly parallel to the source chord)
+          // have no exact vertex correspondence: scalar mirror only.
+          const cross = Math.abs(src.n[0] * e.n[1] - src.n[1] * e.n[0]);
+          if (cross > 0.2) {
+            const uMid = clamp(rawU(e.mid), 0, 1);
+            const scalar =
+              ((src.n[0] * e.n[0] + src.n[1] * e.n[1]) * heightAt(uMid)) / e.bulgeScale;
+            if (Math.abs(scalar) > 0.05) {
+              setCurve(entry, cand.idx, clamp(scalar, -28, 28));
+              setMode(entry, cand.idx, srcMode);
+            }
+            return;
+          }
+          // Translation mapping the source chord LINE onto the sibling's:
+          // the perpendicular distance between the two (parallel) lines,
+          // along the sibling's outward normal.
+          const g = (e.p0[0] - srcP0[0]) * e.n[0] + (e.p0[1] - srcP0[1]) * e.n[1];
+          const tvec = [e.n[0] * g, e.n[1] * g];
+          const profileAt = (u) => [
+            srcP0[0] + uh[0] * u * sLen + tvec[0] + src.n[0] * heightAt(u),
+            srcP0[1] + uh[1] * u * sLen + tvec[1] + src.n[1] * heightAt(u),
+          ];
+          const dispAt = (X) => {
+            const ur = rawU(X);
+            if (ur < -0.001 || ur > 1.001) return [0, 0];
+            const u = clamp(ur, 0, 1);
+            const P = profileAt(u);
+            return [P[0] - X[0], P[1] - X[1]];
+          };
+          const d0 = dispAt(e.p0);
+          const d1 = dispAt(e.p1);
+          const apexInside = 0.5 > lo + 0.02 && 0.5 < hi - 0.02;
+          const apexRel = (0.5 - lo) / (hi - lo || 1);
+          const dispLen = (d) => Math.hypot(d[0], d[1]);
+          const endpointsClear = dispLen(d0) < 0.05 && dispLen(d1) < 0.05;
+          const toLocalDisp = (dpage) => [(dpage[0] * 100) / b.w, (dpage[1] * 100) / b.h];
+          const startLocal = [cand.local[0][0] + toLocalDisp(d0)[0], cand.local[0][1] + toLocalDisp(d0)[1]];
+          const endLocal = [cand.local[1][0] + toLocalDisp(d1)[0], cand.local[1][1] + toLocalDisp(d1)[1]];
+          let bpLocal = null;
+          if (apexInside && srcMode === 'peak') {
+            bpLocal = pageToLocal(b, profileAt(0.5));
+          }
+
+          // Scalar mirror: exact when the profile's apex lands on the
+          // sibling's chord mid with undisplaced endpoints (peak), and the
+          // smooth-bump approximation for curves with the apex inside.
+          const scalarMirror = () => {
+            const dMid = dispAt(e.mid);
+            const scalar = (dMid[0] * e.n[0] + dMid[1] * e.n[1]) / e.bulgeScale;
+            if (Math.abs(scalar) < 0.05 && !endpointsClear) return;
+            setCurve(entry, cand.idx, clamp(scalar, -28, 28));
+            setMode(entry, cand.idx, srcMode);
+          };
+
+          const wantsVertices =
+            !(endpointsClear && apexInside && (srcMode === 'curve' || Math.abs(apexRel - 0.5) < 0.06)) &&
+            inBox(startLocal) &&
+            inBox(endLocal) &&
+            (!bpLocal || inBox(bpLocal));
+          if (!wantsVertices) {
+            scalarMirror();
+            return;
+          }
+
+          // Vertex path: the edge chain carries the translated profile.
+          const chain = [startLocal];
+          if (bpLocal) chain.push(bpLocal);
+          chain.push(endLocal);
+          const baseCount = frameVerts.length;
+          const newVerts = [];
+          for (let i = 0; i < baseCount; i += 1) {
+            if (i === cand.idx) newVerts.push(...chain);
+            else if (i === (cand.idx + 1) % baseCount) continue;
+            else newVerts.push([frameVerts[i][0], frameVerts[i][1]]);
+          }
+          const newCurves = [...frameCurves];
+          const newModes = [...frameModes];
+          newCurves[cand.idx] = 0;
+          newModes[cand.idx] = 'curve';
+          const newRadii = [...frameRadii];
+          if (bpLocal) {
+            newCurves.splice(cand.idx + 1, 0, 0);
+            newModes.splice(cand.idx + 1, 0, 'curve');
+            newRadii.splice(cand.idx + 1, 0, 0);
+          }
+          setVertexPatch(newVerts, newCurves, newModes, newRadii, true);
+        };
+
+        // Flatten transition: previously-deformed edge now straight. Scalar
+        // mirrors revert to 0; box-derived conversions collapse back to the
+        // plain rectangle.
+        const restoreFollowed = () => {
+          for (const cand of candidates) {
+            if (collapsed) {
+              setVertexPatch(collapsed.verts, [0, 0, 0, 0], ['curve', 'curve', 'curve', 'curve'], collapsed.radii, false);
+            } else {
+              setCurve(entry, cand.idx, 0);
+              setMode(entry, cand.idx, 'curve');
+            }
+          }
+        };
+
+        if (Math.abs(depth) > 0.05) {
+          for (const cand of candidates) followEdge(cand);
+        } else if (Math.abs(prevArr[editedIdx]) > 0.15) {
+          restoreFollowed();
         }
       }
       // Corner mirroring stays between rectangles (polygons have no radii).
@@ -1213,7 +1560,8 @@ export function computeRectShapeSiblingAdaptation(
       patch: {
         edgeCurves: JSON.stringify(entry.edgeCurves),
         edgeModes: JSON.stringify(entry.edgeModes),
-        cornerRadii: formatCornerRadii(entry.cornerRadii),
+        cornerRadii: entry.perVertexRadii ? formatVertexRadii(entry.cornerRadii) : formatCornerRadii(entry.cornerRadii),
+        ...(entry.clipPolygon !== undefined ? { clipPolygon: entry.clipPolygon } : {}),
       },
     }));
 }

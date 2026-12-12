@@ -613,7 +613,8 @@ test('computePanelShapeOverflow accounts for edge curves on rounded panels', () 
 
 test('computeRectShapeSiblingAdaptation deforms an oblique sibling like a diagonal', () => {
   // Case du haut (bord du bas courbe) au-dessus d'une case polygonale collée :
-  // le bord de la polygone qui fait face reçoit la courbe miroir + le mode.
+  // les arêtes qui font face reçoivent la déformation. Le bord oblique, non
+  // parallèle à la corde source, suit en miroir scalaire.
   const panels = [
     { id: 'a', x: 0, y: 0, w: 48, h: 40 },
     { id: 'b', x: 0, y: 42, w: 48, h: 58, clipPolygon: '10 0, 100 0, 100 100, 0 100, 0 10' },
@@ -630,10 +631,111 @@ test('computeRectShapeSiblingAdaptation deforms an oblique sibling like a diagon
   const curves = JSON.parse(updates[0].patch.edgeCurves);
   const modes = JSON.parse(updates[0].patch.edgeModes);
   assert.equal(curves.length, 5);
-  // Miroir en coordonnées page : même profondeur en px que le bord de a,
-  // donc 10 et non 12 (b est plus grande, bulgeScale 0,53 contre 0,44).
-  assert.equal(curves[0], 10); // bord du haut de b : miroir du bas de a
+  assert.equal(curves[0], 9); // bord du haut de b : miroir page-space de la pointe de a
+  assert.equal(curves[4], 0.6); // la petite diagonale suit à peine
   assert.equal(modes[0], 'peak');
+  assert.equal(modes[4], 'peak');
+});
+
+test('excroissance en pointe : les deux cases du dessous suivent la case déformée', () => {
+  // Géométrie réelle de la planche : case 4 (rect) avec une pointe bas dont
+  // l'apex tombe DANS l'envergure de la case 5 ; la case 6 est entièrement à
+  // droite de l'apex. Les deux cases se déforment en géométrie (converties en
+  // polygones dérivés du box) pour que la gouttière suive la pointe.
+  const panels = [
+    { id: 'src', x: 15.6, y: 38.1, w: 51.5, h: 31.1 },
+    { id: 'left', x: 0, y: 70.7, w: 49.3, h: 29.3, cornerRadii: '[0,0,12,0]' },
+    { id: 'right', x: 50.8, y: 70.7, w: 49.2, h: 29.3 },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(panels, 'src', [0, 0, 13.1, 0], [0, 0, 0, 0], {
+    fixedGap: true,
+    edgeModes: ['curve', 'curve', 'peak', 'curve'],
+  });
+  const left = updates.find((u) => u.id === 'left');
+  const right = updates.find((u) => u.id === 'right');
+  assert.ok(left && right);
+  // Case 5 : pentagone, sommet inséré à la position de l'apex, bords suivis plats.
+  assert.equal(left.patch.clipPolygon, '0 0, 83.9 18.5, 100 12.8, 100 100, 0 100');
+  assert.equal(JSON.parse(left.patch.edgeCurves).every((c) => c === 0), true);
+  assert.equal(JSON.parse(left.patch.cornerRadii)[3], 12); // l'arrondi BR est conservé
+  // Case 6 : quadrilatère, bord du haut en pente (apex à droite de son span).
+  assert.equal(right.patch.clipPolygon, '0 11.7, 100 0, 100 100, 0 100');
+  const gapAtApex =
+    70.7 + (18.5 / 100) * 29.3 - (38.1 + 31.1 + 13.1 * ((51.5 + 31.1) / 200));
+  assert.ok(Math.abs(gapAtApex - 1.5) < 0.15, `gouttière constante à l'apex: ${gapAtApex}`);
+});
+
+test('aplatissement de la pointe : les cases converties redeviennent des rectangles', () => {
+  const panels = [
+    { id: 'src', x: 15.6, y: 38.1, w: 51.5, h: 31.1 },
+    {
+      id: 'left',
+      x: 0,
+      y: 70.7,
+      w: 49.3,
+      h: 29.3,
+      clipPolygon: '0 0, 83.9 18.5, 100 12.8, 100 100, 0 100',
+      edgeCurves: '[0,0,0,0,0]',
+      edgeModes: '["curve","curve","curve","curve","curve"]',
+      cornerRadii: '[0,0,0,12,0]',
+    },
+    {
+      id: 'right',
+      x: 50.8,
+      y: 70.7,
+      w: 49.2,
+      h: 29.3,
+      clipPolygon: '0 11.7, 100 0, 100 100, 0 100',
+      edgeCurves: '[0,0,0,0]',
+      cornerRadii: '[0,0,0,0]',
+    },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(
+    panels,
+    'src',
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    { fixedGap: true, edgeModes: ['curve', 'curve', 'peak', 'curve'], prevCurves: '[0,0,13.1,0]' }
+  );
+  const left = updates.find((u) => u.id === 'left');
+  const right = updates.find((u) => u.id === 'right');
+  assert.ok(left && right);
+  assert.equal(left.patch.clipPolygon, null);
+  assert.equal(JSON.parse(left.patch.cornerRadii).length, 4);
+  assert.equal(JSON.parse(left.patch.cornerRadii)[2], 12); // l'arrondi BR est revenu à son indice
+  assert.equal(right.patch.clipPolygon, null);
+});
+
+test('polygon panels render per-vertex rounded corners', () => {
+  // Un polygone dérivé d'un rectangle garde ses coins arrondis (ici BL).
+  const path = buildPanelSvgPathData(
+    [
+      [0, 0],
+      [100, 0],
+      [100, 100],
+      [0, 100],
+    ],
+    [0, 0, 0, 0],
+    200,
+    100,
+    null,
+    [0, 0, 0, 10]
+  );
+  assert.ok(path.includes('C'), path); // bezier de coin présent
+  const sharp = buildPanelSvgPathData(
+    [
+      [0, 0],
+      [100, 0],
+      [100, 100],
+      [0, 100],
+    ],
+    [0, 0, 0, 0],
+    200,
+    100,
+    null,
+    [0, 0, 0, 0]
+  );
+  assert.ok(!sharp.includes('C'), sharp);
 });
 
 test('computeRectShapeSiblingAdaptation mirrors curves at equal pixel depth across sizes', () => {

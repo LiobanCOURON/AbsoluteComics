@@ -1,11 +1,9 @@
 import { resolveMediaUrl } from './api.js';
 import {
+  buildPolygonShapeSegments,
   buildRectShapeSegments,
-  computeEdgeGeometry,
   computePanelShapeOverflow,
   hasNonDefaultShape,
-  parseEdgeCurves,
-  parseEdgeModes,
   parsePolygonVertices,
 } from '/shared/panel-geometry.mjs';
 
@@ -188,26 +186,20 @@ function drawBubbleShape(ctx, bubble, bx, by, bw, bh, tx, ty, scale) {
 function tracePanelShape(ctx, px, py, pw, ph, panel, scale) {
   if (panel.clipPolygon) {
     const verts = parsePolygonVertices(panel.clipPolygon);
-    const curves = parseEdgeCurves(panel.edgeCurves, verts.length);
-    const modes = parseEdgeModes(panel.edgeModes, verts.length);
-    const sx = pw / 100;
-    const sy = ph / 100;
     ctx.beginPath();
-    for (let i = 0; i < verts.length; i += 1) {
-      const p0 = verts[i];
-      const p1 = verts[(i + 1) % verts.length];
-      const g = computeEdgeGeometry(p0, p1, curves[i], sx, sy);
-      if (i === 0) ctx.moveTo(px + g.x0, py + g.y0);
-      if (Math.abs(curves[i]) > 0.15) {
-        if (modes[i] === 'peak') {
-          ctx.lineTo(px + g.hx, py + g.hy);
-          ctx.lineTo(px + g.x1, py + g.y1);
-        } else {
-          ctx.quadraticCurveTo(px + g.cx, py + g.cy, px + g.x1, py + g.y1);
-        }
-      } else {
-        ctx.lineTo(px + g.x1, py + g.y1);
-      }
+    const segs = buildPolygonShapeSegments(
+      verts,
+      panel.edgeCurves,
+      panel.edgeModes,
+      panel.cornerRadii,
+      pw,
+      ph
+    );
+    for (const s of segs) {
+      if (s.type === 'M') ctx.moveTo(px + s.x, py + s.y);
+      else if (s.type === 'L') ctx.lineTo(px + s.x, py + s.y);
+      else if (s.type === 'Q') ctx.quadraticCurveTo(px + s.cx, py + s.cy, px + s.x, py + s.y);
+      else ctx.bezierCurveTo(px + s.c1x, py + s.c1y, px + s.c2x, py + s.c2y, px + s.x, py + s.y);
     }
     ctx.closePath();
     return;

@@ -1042,6 +1042,41 @@ export function computeRectShapeSiblingAdaptation(
     panel.y + ((local0[1] + local1[1]) / 2) * (panel.h / 100),
   ];
 
+  // Page-space geometry of one edge: endpoints, outward unit normal and the
+  // pixel depth of a curve value. The rendered bulge is curve × (w+h)/200
+  // (buildRectShapeSegments bulgeScale), so two panels of different sizes
+  // need different curve values to draw parallel curves across a gutter.
+  const pageEdge = (panel, p0, p1) => {
+    const sx = panel.w / 100;
+    const sy = panel.h / 100;
+    const dx = (p1[0] - p0[0]) * sx;
+    const dy = (p1[1] - p0[1]) * sy;
+    const len = Math.hypot(dx, dy) || 1;
+    return {
+      mid: pageMid(panel, p0, p1),
+      n: [dy / len, -dx / len],
+      bulgeScale: (sx + sy) / 2,
+    };
+  };
+  const RECT_EDGE_VERTS = [
+    [
+      [0, 0],
+      [100, 0],
+    ],
+    [
+      [100, 0],
+      [100, 100],
+    ],
+    [
+      [100, 100],
+      [0, 100],
+    ],
+    [
+      [0, 100],
+      [0, 0],
+    ],
+  ];
+
   // The edited edge facing one cardinal direction: exact for rectangles,
   // dominant normal (longest edge wins ties) for polygons.
   const facingEdge = (dir) => {
@@ -1146,7 +1181,19 @@ export function computeRectShapeSiblingAdaptation(
         const refMid = pageMid(edited, verts[editedIdx], verts[(editedIdx + 1) % verts.length]);
         const target = isPoly ? facingBackEdge(sibVerts, dir.n, refMid, b) : dir.rectEdge;
         if (target >= 0) {
-          setCurve(entry, target, -curves[editedIdx]);
+          const a = pageEdge(edited, verts[editedIdx], verts[(editedIdx + 1) % verts.length]);
+          const [bp0, bp1] = isPoly
+            ? [sibVerts[target], sibVerts[(target + 1) % sibVerts.length]]
+            : RECT_EDGE_VERTS[target];
+          const s = pageEdge(b, bp0, bp1);
+          // Mirror in page space: the sibling's displaced midpoint must sit
+          // where the edited edge's bulge lands (translated across the
+          // gutter), so the two curves stay parallel with a constant gap.
+          // The scalar stored on the sibling is resolved along its own
+          // outward normal, scaled by its own bulgeScale.
+          const facing = a.n[0] * s.n[0] + a.n[1] * s.n[1];
+          const mirrored = facing * curves[editedIdx] * a.bulgeScale;
+          setCurve(entry, target, clamp(mirrored / s.bulgeScale, -28, 28));
           setMode(entry, target, modes[editedIdx]);
         }
       }

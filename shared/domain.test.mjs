@@ -98,7 +98,9 @@ test('computeRectShapeSiblingAdaptation mirrors the peak mode to the glued neigh
   assert.equal(updates.length, 1);
   assert.equal(updates[0].id, 'b');
   assert.equal(updates[0].patch.edgeModes, '["peak","curve","curve","curve"]');
-  assert.equal(updates[0].patch.edgeCurves, '[12,0,0,0]');
+  // Miroir en coordonnées page : b est plus grande que a (bulgeScale 0,53
+  // contre 0,44), donc une valeur plus faible suffit pour la même profondeur.
+  assert.equal(updates[0].patch.edgeCurves, '[10,0,0,0]');
 });
 
 test('format presets include BD, Comics, Manga RTL, and Webtoon', () => {
@@ -628,8 +630,32 @@ test('computeRectShapeSiblingAdaptation deforms an oblique sibling like a diagon
   const curves = JSON.parse(updates[0].patch.edgeCurves);
   const modes = JSON.parse(updates[0].patch.edgeModes);
   assert.equal(curves.length, 5);
-  assert.equal(curves[0], 12); // bord du haut de b : miroir du bas de a
+  // Miroir en coordonnées page : même profondeur en px que le bord de a,
+  // donc 10 et non 12 (b est plus grande, bulgeScale 0,53 contre 0,44).
+  assert.equal(curves[0], 10); // bord du haut de b : miroir du bas de a
   assert.equal(modes[0], 'peak');
+});
+
+test('computeRectShapeSiblingAdaptation mirrors curves at equal pixel depth across sizes', () => {
+  // a (40×20) au-dessus de b (40×60) : la même valeur brute donnerait des
+  // courbes de profondeurs différentes (bulgeScale 0,30 contre 0,50) et un
+  // intervalle variable. Le miroir page-space compense par le rapport.
+  const panels = [
+    { id: 'a', x: 0, y: 0, w: 40, h: 20 },
+    { id: 'b', x: 0, y: 22, w: 40, h: 60 },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(panels, 'a', [0, 0, -12, 0], [0, 0, 0, 0], {
+    fixedGap: true,
+  });
+  const b = updates.find((u) => u.id === 'b');
+  assert.ok(b);
+  const curveB = JSON.parse(b.patch.edgeCurves)[0];
+  assert.equal(curveB, 7.2); // 12 × 0,30 / 0,50
+  // Les deux courbes rendues ont la même profondeur en pixels
+  // (bulge = curve × (w+h)/200, avec w/h en px ×10 dans l'app).
+  const depthA = 12 * ((400 + 200) / 200);
+  const depthB = curveB * ((400 + 600) / 200);
+  assert.ok(Math.abs(depthA - depthB) < 0.5, `${depthA} ~ ${depthB}`);
 });
 
 test('computeRectShapeSiblingAdaptation keeps sibling edge curves on corner-only gestures', () => {

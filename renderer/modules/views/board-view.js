@@ -436,7 +436,7 @@ export function renderBoardView(container, state, actions) {
                 ? `calc(${g.hy}% + ${(-g.ny * 9).toFixed(1)}px)`
                 : `${g.hy}%`;
               const edgeMode = parseEdgeModes(p.edgeModes, verts.length)[idx];
-              return `<div class="handle-curve ${Math.abs(curves[idx]) > 0.2 ? 'is-curved' : ''} ${edgeMode === 'peak' ? 'is-peak' : ''}" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour déformer ce bord · clic : droit/courbe · double-clic : arrondi ↔ droit (pointe)" aria-label="Bord ${idx + 1} : ${edgeMode === 'peak' ? 'droit en pointe' : 'courbe arrondie'}"></div>`;
+              return `<div class="handle-curve ${Math.abs(curves[idx]) > 0.2 ? 'is-curved' : ''} ${edgeMode === 'peak' ? 'is-peak' : ''}" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour déformer ce bord · clic droit : arrondi ↔ droit (pointe)" aria-label="Bord ${idx + 1} : ${edgeMode === 'peak' ? 'droit en pointe' : 'courbe arrondie'}"></div>`;
             })
             .join('')
         : '';
@@ -2137,10 +2137,10 @@ function bindBoardEvents(
       window.addEventListener('mouseup', onUp);
     });
 
-    // Double-click: choose between smooth curve ("arrondi") and straight peak
-    // ("droit", two straight segments) for this edge. The shared edge keeps
-    // the same mode on the neighbouring panel.
-    handle.addEventListener('dblclick', async (e) => {
+    // Right-click (or double-click): choose between smooth curve ("arrondi")
+    // and straight peak ("droit", two straight segments) for this edge. The
+    // shared edge keeps the same mode on the neighbouring panel.
+    const toggleEdgeMode = async (e) => {
       e.preventDefault();
       e.stopPropagation();
       const panel = pagePanels.find((p) => p.id === panelId);
@@ -2191,7 +2191,9 @@ function bindBoardEvents(
           : `Bord ${idx + 1} : courbe arrondie.`,
         'success'
       );
-    });
+    };
+    handle.addEventListener('contextmenu', toggleEdgeMode);
+    handle.addEventListener('dblclick', toggleEdgeMode);
   });
 
   // Corner Handles: drag outward to round "en avant" (the panel bounding rect

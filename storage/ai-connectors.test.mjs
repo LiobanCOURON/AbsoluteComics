@@ -594,3 +594,130 @@ test('POST /api/pages/:id/restore-snapshot transactionally restores panels and b
     cleanup();
   }
 });
+
+test('/generate and /edit slash commands bypass LLM and pass prompt verbatim to Qwen 2.1 workflows', async () => {
+  const { storage, rootDir, cleanup } = createTempStorage();
+  const router = createApiRouter(storage);
+
+  fs.mkdirSync(path.join(rootDir, 'workflows'), { recursive: true });
+  fs.writeFileSync(
+    path.join(rootDir, 'workflows', 'qwen-21-turbo-gen.json'),
+    JSON.stringify({
+      name: 'Qwen 2.1 Turbo Gen',
+      workflow: {
+        1: { class_type: 'CLIPTextEncode', inputs: { text: '%prompt%' } },
+        2: { class_type: 'CLIPTextEncode', inputs: { text: '%negative%' } },
+        3: { class_type: 'EmptyLatentImage', inputs: { width: 512, height: 512, batch_size: 1 } },
+        4: { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0], negative: ['2', 0], latent_image: ['3', 0] } },
+        5: { class_type: 'SaveImage', inputs: { images: ['4', 0], filename_prefix: 'qwen_gen' } },
+      },
+    })
+  );
+  fs.writeFileSync(
+    path.join(rootDir, 'workflows', 'qwen-21-edit.json'),
+    JSON.stringify({
+      name: 'Qwen 2.1 Edit',
+      workflow: {
+        1: { class_type: 'CLIPTextEncode', inputs: { text: '%prompt%' } },
+        2: { class_type: 'CLIPTextEncode', inputs: { text: '%negative%' } },
+        3: { class_type: 'LoadImage', inputs: { image: 'placeholder.png' } },
+        4: { class_type: 'VAEEncode', inputs: { pixels: ['3', 0] } },
+        5: { class_type: 'KSampler', inputs: { seed: 1, positive: ['1', 0], negative: ['2', 0], latent_image: ['4', 0] } },
+        6: { class_type: 'SaveImage', inputs: { images: ['5', 0], filename_prefix: 'qwen_edit' } },
+      },
+    })
+  );
+
+  const project = storage.listProjects()[0];
+  const ws = storage.getProjectWorkspace(project.id);
+  const emptyPanel = storage.updatePanel(ws.panels[0].id, { mediaId: null });
+
+  const recordedPrompts = [];
+  let uploadedCount = 0;
+
+  const mockComfy = await startMockServer((req, res, body) => {
+    if (req.url === '/upload/image' && req.method === 'POST') {
+      uploadedCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ name: 'panel_ref.png' }));
+      return;
+    }
+    if (req.url === '/prompt' && req.method === 'POST') {
+      const promptText = body?.prompt?.['1']?.inputs?.text;
+      const loadImage = body?.prompt?.['3']?.inputs?.image || null;
+      recordedPrompts.push({ promptText, loadImage });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ prompt_id: `job_${recordedPrompts.length}` }));
+      return;
+    }
+    if (req.url.startsWith('/history/job_')) {
+      const jobId = req.url.split('/').pop();
+      const outNode = jobId === 'job_1' ? '5' : '6';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          [jobId]: { outputs: { [outNode]: { images: [{ filename: `${jobId}.png`, subfolder: '', type: 'output' }] } } },
+        })
+      );
+      return;
+    }
+    if (req.url.startsWith('/view')) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(PNG_1X1);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  try {
+    // Deliberately leave LLM endpoint empty to prove /generate and /edit work without an LLM!
+    storage.saveSettings({
+      llm: { endpoint: '', model: '', vision: 'auto' },
+      comfyui: { endpoint: mockComfy.url, defaultWorkflowId: '', defaultI2iWorkflowId: '' },
+    });
+
+    // /edit on a panel without any image gives a clear error
+    const noRefEdit = await router('POST', '/api/ai/llm/chat', {
+      projectId: project.id,
+      message: '/edit Turn sky purple',
+      activePageNumber: 1,
+      selectedPanelId: emptyPanel.id,
+    });
+    assert.equal(noRefEdit.status, 400);
+
+    // /generate passes verbatim text to Qwen 2.1 T2I
+    const genRes = await router('POST', '/api/ai/llm/chat', {
+      projectId: project.id,
+      message: '/generate Wide shot of a wooden lighthouse in mist, clean line art',
+      activePageNumber: 1,
+      selectedPanelId: emptyPanel.id,
+    });
+    assert.equal(genRes.status, 200);
+    assert.equal(genRes.data.status, 'done');
+    assert.equal(genRes.data.variations.length, 1);
+    assert.equal(genRes.data.toolEvents[0].tool, 'direct_qwen_command');
+    assert.equal(genRes.data.toolEvents[0].command, 'generate');
+    assert.equal(genRes.data.toolEvents[0].workflowId, 'qwen-21-turbo-gen');
+    assert.equal(recordedPrompts[0].promptText, 'Wide shot of a wooden lighthouse in mist, clean line art');
+    assert.equal(recordedPrompts[0].loadImage, null);
+
+    // /edit on the now-illustrated panel passes verbatim text + uploaded reference to Qwen 2.1 Edit
+    const editRes = await router('POST', '/api/ai/llm/chat', {
+      projectId: project.id,
+      message: '/edit Add warm orange lantern light on the cliff',
+      activePageNumber: 1,
+      selectedPanelId: emptyPanel.id,
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.data.variations.length, 1);
+    assert.equal(editRes.data.toolEvents[0].command, 'edit');
+    assert.equal(editRes.data.toolEvents[0].workflowId, 'qwen-21-edit');
+    assert.equal(uploadedCount, 1);
+    assert.equal(recordedPrompts[1].promptText, 'Add warm orange lantern light on the cliff');
+    assert.equal(recordedPrompts[1].loadImage, 'panel_ref.png');
+  } finally {
+    await mockComfy.close();
+    cleanup();
+  }
+});
+

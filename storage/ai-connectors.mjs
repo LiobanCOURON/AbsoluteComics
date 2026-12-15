@@ -8,6 +8,10 @@ import {
   applyWorkflowMapping,
 } from '../shared/comfy-workflow.mjs';
 import { getFormatPreset } from '../shared/formats.mjs';
+import {
+  parseChatSlashCommand,
+  resolveDirectQwenWorkflowId,
+} from '../shared/chat-commands.mjs';
 
 const VISION_MODEL_INCLUDE_RE =
   /(?:^|[-_/:.])(vl|vision|multimodal|llava|bakllava|moondream|minicpm[-_.]?v|internvl|cogvlm|pixtral|molmo|janus|smolvlm|qvq|deepseek[-_.]?vl|kimi[-_.]?vl|granite[-_.]?vision|phi[-_.]?(?:3\.5[-_.]?vision|4[-_.]?multimodal))|\b(gemma[-_.]?[34]|qwen[23](?:\.\d+)?[-_.]?vl|qwen3\.5|llama[-_.]?3\.2[-_.]?.*vision|llama[-_.]?4|mistral[-_.]?small[-_.]?3\.[12]|gpt[-_.]?4o|gpt[-_.]?4\.1|gpt[-_.]?4\.5|gpt[-_.]?5|o[134](?:[-_.]|$)|claude[-_.]?[34]|gemini)/i;
@@ -548,10 +552,6 @@ function normalizeToolCalls(rawToolCalls) {
 export async function runProjectChatWithLlm(storage, settings, payload = {}) {
   const llmConfig = settings?.llm || {};
   const comfyConfig = settings?.comfyui || {};
-  const endpoint = cleanBaseUrl(llmConfig.endpoint);
-  if (!endpoint) {
-    throw new Error('Configurez d’abord l’URL du serveur LLM dans Paramètres IA.');
-  }
 
   const projectId = String(payload.projectId || '').trim();
   const workspace = storage.getProjectWorkspace(projectId);
@@ -559,12 +559,92 @@ export async function runProjectChatWithLlm(storage, settings, payload = {}) {
     throw new Error('Projet introuvable.');
   }
 
-  const visionCompatible = isLlmVisionCompatible(llmConfig);
-  const snapshots = sanitizePageSnapshots(payload.pageSnapshots);
-  const allowClientRenderRequest = payload.allowClientRenderRequest !== false;
   const activePageNumber = Number(payload.activePageNumber) || workspace.pages[0]?.pageNumber || 1;
   const selectedPanelId = payload.selectedPanelId || null;
   const contextMediaId = payload.contextMediaId || null;
+
+  // Direct slash commands (`/generate ...`, `/edit ...`) bypass the LLM and
+  // pass the exact user text straight to Qwen 2.1 via ComfyUI.
+  if (!payload.resumeState) {
+    const slashCmd = parseChatSlashCommand(payload.message);
+    if (slashCmd) {
+      if (!slashCmd.prompt) {
+        throw new Error(
+          `Indiquez votre texte après /${slashCmd.command} (ex. /${slashCmd.command} Wide cinematic comic panel...).`
+        );
+      }
+      const activePage = resolvePageByNumber(workspace, activePageNumber);
+      const target = resolvePanelTarget(workspace, activePage, null, selectedPanelId);
+      if (!activePage || !target) {
+        throw new Error(
+          'Sélectionnez ou créez une case sur la planche avant d’utiliser /generate ou /edit.'
+        );
+      }
+
+      const isEdit = slashCmd.command === 'edit';
+      const fallbackLayerMediaId =
+        Array.isArray(target.imageLayers) && target.imageLayers.length > 0
+          ? target.imageLayers[target.imageLayers.length - 1].mediaId
+          : null;
+      const refMediaId = isEdit ? contextMediaId || target.mediaId || fallbackLayerMediaId || null : null;
+      if (isEdit && !refMediaId) {
+        throw new Error(
+          'Aucune image source trouvée pour /edit : sélectionnez une case illustrée ou lancez « Éditer avec IA » depuis un média.'
+        );
+      }
+
+      const workflowId = resolveDirectQwenWorkflowId(
+        storage.listWorkflows(),
+        comfyConfig,
+        slashCmd.command
+      );
+      storage.updatePanel(target.id, { imagePrompt: slashCmd.prompt });
+      const genRes = await generatePanelImageWithComfy(storage, comfyConfig, {
+        projectId,
+        pageId: activePage.id,
+        panelId: target.id,
+        prompt: slashCmd.prompt,
+        workflowId,
+        referenceMediaId: refMediaId || undefined,
+        preferImg2Img: isEdit,
+      });
+
+      const variation = {
+        mediaId: genRes.asset.id,
+        relativePath: genRes.asset.relativePath,
+        label: `P${activePage.pageNumber} · Case ${target.sortOrder} · ${genRes.dimensions.width}×${genRes.dimensions.height}`,
+      };
+      return {
+        status: 'done',
+        reply: isEdit
+          ? `Édition directe Qwen 2.1 appliquée sur la case ${target.sortOrder} (Planche ${activePage.pageNumber}).`
+          : `Illustration générée directement via Qwen 2.1 sur la case ${target.sortOrder} (Planche ${activePage.pageNumber}).`,
+        variations: [variation],
+        targetPanelId: target.id,
+        toolEvents: [
+          {
+            tool: 'direct_qwen_command',
+            command: slashCmd.command,
+            ok: true,
+            pageNumber: activePage.pageNumber,
+            panelNumber: target.sortOrder,
+            mediaId: genRes.asset.id,
+            workflowId: workflowId || null,
+          },
+        ],
+        visionUsed: false,
+      };
+    }
+  }
+
+  const endpoint = cleanBaseUrl(llmConfig.endpoint);
+  if (!endpoint) {
+    throw new Error('Configurez d’abord l’URL du serveur LLM dans Paramètres IA.');
+  }
+
+  const visionCompatible = isLlmVisionCompatible(llmConfig);
+  const snapshots = sanitizePageSnapshots(payload.pageSnapshots);
+  const allowClientRenderRequest = payload.allowClientRenderRequest !== false;
   const preferImg2Img = Boolean(payload.preferImg2Img && contextMediaId);
   const model = llmConfig.model || 'llama3.1:8b';
   const temperature = Number(llmConfig.temperature ?? 0.7);

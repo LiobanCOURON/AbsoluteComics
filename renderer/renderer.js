@@ -1,6 +1,7 @@
 import { apiRequest } from './modules/api.js';
 import { showToast } from './modules/ui-helpers.js';
 import { createPageHistoryManager } from '/shared/page-history.mjs';
+import { resolveBoardDeleteAction } from '/shared/panel-layers.mjs';
 import { renderProjectsView } from './modules/views/projects-view.js';
 import { renderBoardView } from './modules/views/board-view.js';
 import { renderExportView } from './modules/views/export-view.js';
@@ -13,6 +14,7 @@ const state = {
   selectedPanelId: null,
   selectedBubbleId: null,
   selectedLayerId: null,
+  selectedArtworkTarget: null,
   projectFilter: 'all',
   boardZoom: 0.3,
   boardMode: 'resize',
@@ -40,6 +42,7 @@ let historyOpInFlight = false;
 const isTextEntryTarget = (target) => {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
+  if (target.getAttribute('role') === 'button') return true;
   return ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(target.tagName);
 };
 
@@ -71,24 +74,53 @@ async function deleteSelectedBoardItem() {
   const bubbleId = state.selectedBubbleId;
   const layerId = state.selectedLayerId;
   if (!panelId && !bubbleId) return;
+  const panel = panelId ? state.workspace?.panels?.find((p) => p.id === panelId) || null : null;
+  const deleteAction = resolveBoardDeleteAction({
+    panel,
+    bubbleId,
+    layerId,
+    selectedArtworkTarget: state.selectedArtworkTarget,
+    boardMode: state.boardMode,
+  });
+  if (deleteAction === 'noop') {
+    if (panel && !panel.mediaId && (state.selectedArtworkTarget === 'base' || state.boardMode === 'move')) {
+      state.selectedArtworkTarget = null;
+      showToast('Aucun média à retirer de cette case.');
+    }
+    return;
+  }
   boardDeleteInFlight = true;
   const pageId = state.activePageId;
   try {
-    if (panelId && layerId) {
+    if (deleteAction === 'remove-layer') {
       // A compositing layer is selected: remove just that layer, keep the panel.
-      const panel = state.workspace?.panels?.find((p) => p.id === panelId);
       const nextLayers = (panel?.imageLayers || []).filter((l) => l.id !== layerId);
       await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
         imageLayers: nextLayers,
       });
       state.selectedLayerId = null;
-    } else if (panelId) {
+      state.selectedArtworkTarget = null;
+    } else if (deleteAction === 'clear-base-media') {
+      // The panel's background media is selected/targeted: detach it from the
+      // panel without deleting the panel itself or the media from the library.
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+        mediaId: null,
+        imageZoom: 1,
+        imageOffsetX: 0,
+        imageOffsetY: 0,
+      });
+      state.selectedArtworkTarget = null;
+      showToast('Image de fond retirée de la case (conservée dans la bibliothèque).');
+    } else if (deleteAction === 'delete-panel') {
       await apiRequest('DELETE', `/api/panels/${encodeURIComponent(panelId)}`);
       state.selectedPanelId = null;
-    } else {
+      state.selectedLayerId = null;
+      state.selectedArtworkTarget = null;
+    } else if (deleteAction === 'delete-bubble') {
       await apiRequest('DELETE', `/api/bubbles/${encodeURIComponent(bubbleId)}`);
       state.selectedBubbleId = null;
       state.selectedLayerId = null;
+      state.selectedArtworkTarget = null;
     }
     await actions.refreshWorkspace(pageId);
   } catch (err) {
@@ -139,6 +171,12 @@ const actions = {
 
   setBoardMode(mode) {
     state.boardMode = mode === 'move' ? 'move' : 'resize';
+    if (state.boardMode === 'resize') {
+      state.selectedArtworkTarget = null;
+    } else if (state.selectedPanelId && !state.selectedLayerId) {
+      const panel = state.workspace?.panels?.find((p) => p.id === state.selectedPanelId);
+      state.selectedArtworkTarget = panel?.mediaId ? 'base' : null;
+    }
     renderCurrentView();
   },
 
@@ -193,6 +231,10 @@ const actions = {
       if (state.selectedPanelId && !ws.panels.some((p) => p.id === state.selectedPanelId)) {
         state.selectedPanelId = null;
         state.selectedLayerId = null;
+        state.selectedArtworkTarget = null;
+      } else if (state.selectedArtworkTarget === 'base') {
+        const restoredPanel = ws.panels.find((p) => p.id === state.selectedPanelId);
+        if (!restoredPanel?.mediaId) state.selectedArtworkTarget = null;
       }
       if (state.selectedBubbleId && !ws.bubbles.some((b) => b.id === state.selectedBubbleId)) {
         state.selectedBubbleId = null;
@@ -224,6 +266,10 @@ const actions = {
       if (state.selectedPanelId && !ws.panels.some((p) => p.id === state.selectedPanelId)) {
         state.selectedPanelId = null;
         state.selectedLayerId = null;
+        state.selectedArtworkTarget = null;
+      } else if (state.selectedArtworkTarget === 'base') {
+        const restoredPanel = ws.panels.find((p) => p.id === state.selectedPanelId);
+        if (!restoredPanel?.mediaId) state.selectedArtworkTarget = null;
       }
       if (state.selectedBubbleId && !ws.bubbles.some((b) => b.id === state.selectedBubbleId)) {
         state.selectedBubbleId = null;
@@ -260,6 +306,7 @@ const actions = {
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
     state.selectedLayerId = null;
+    state.selectedArtworkTarget = null;
     syncActivePageHistory({ record: false });
     renderCurrentView();
   },
@@ -268,11 +315,21 @@ const actions = {
     state.selectedPanelId = panelId;
     state.selectedBubbleId = null;
     state.selectedLayerId = null;
+    state.selectedArtworkTarget = null;
+    if (rerender) renderCurrentView();
+  },
+
+  selectBaseArtwork(panelId, rerender = true) {
+    state.selectedPanelId = panelId;
+    state.selectedBubbleId = null;
+    state.selectedLayerId = null;
+    state.selectedArtworkTarget = 'base';
     if (rerender) renderCurrentView();
   },
 
   selectLayer(layerId, rerender = true) {
     state.selectedLayerId = layerId;
+    state.selectedArtworkTarget = null;
     if (rerender) renderCurrentView();
   },
 
@@ -280,6 +337,7 @@ const actions = {
     state.selectedBubbleId = bubbleId;
     state.selectedPanelId = null;
     state.selectedLayerId = null;
+    state.selectedArtworkTarget = null;
     if (rerender) renderCurrentView();
   },
 
@@ -287,6 +345,7 @@ const actions = {
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
     state.selectedLayerId = null;
+    state.selectedArtworkTarget = null;
     renderCurrentView();
   },
 
@@ -299,6 +358,7 @@ const actions = {
       state.selectedPanelId = null;
       state.selectedBubbleId = null;
       state.selectedLayerId = null;
+      state.selectedArtworkTarget = null;
       state.chatContextMediaId = null;
       state.chatPreferI2i = false;
       state.view = nextView;
@@ -318,6 +378,7 @@ const actions = {
       state.selectedPanelId = null;
       state.selectedBubbleId = null;
       state.selectedLayerId = null;
+      state.selectedArtworkTarget = null;
       state.view = 'export';
       syncActivePageHistory({ record: false });
       await renderCurrentView();
@@ -368,6 +429,7 @@ const actions = {
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
     state.selectedLayerId = null;
+    state.selectedArtworkTarget = null;
     state.chatContextMediaId = null;
     state.chatPreferI2i = false;
     state.view = 'board';

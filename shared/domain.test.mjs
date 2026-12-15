@@ -19,6 +19,10 @@ import {
 } from './comfy-math.mjs';
 import { buildPdfFromJpegPages } from './pdf-builder.mjs';
 import {
+  parseChatSlashCommand,
+  resolveDirectQwenWorkflowId,
+} from './chat-commands.mjs';
+import {
   MAX_PANEL_LAYERS,
   computeCornerScaleZoom,
   computeDragOffsetPct,
@@ -26,6 +30,7 @@ import {
   computeImageBoxRect,
   formatPanelLayers,
   parsePanelLayers,
+  resolveBoardDeleteAction,
   sanitizePanelLayers,
 } from './panel-layers.mjs';
 import {
@@ -1306,5 +1311,108 @@ test('computePanelSnap aligne largeur/hauteur avec les cases au-dessus/en-dessou
   assert.deepEqual(bypassed.guides, { x: null, y: null });
 });
 
+test('resolveBoardDeleteAction preserves panel when background media is targeted', () => {
+  const panelWithMedia = {
+    id: 'pnl_1',
+    mediaId: 'med_1',
+    imageLayers: [{ id: 'lyr_1', mediaId: 'med_2' }],
+  };
+  const emptyPanel = { id: 'pnl_2', mediaId: null, imageLayers: [] };
 
+  // Selected compositing layer -> only remove layer
+  assert.equal(
+    resolveBoardDeleteAction({
+      panel: panelWithMedia,
+      layerId: 'lyr_1',
+      selectedArtworkTarget: null,
+      boardMode: 'move',
+    }),
+    'remove-layer'
+  );
+
+  // Move mode on base background media -> clear base media, keep panel
+  assert.equal(
+    resolveBoardDeleteAction({
+      panel: panelWithMedia,
+      layerId: null,
+      selectedArtworkTarget: null,
+      boardMode: 'move',
+    }),
+    'clear-base-media'
+  );
+
+  // Resize mode with explicit Fond selection -> clear base media, keep panel
+  assert.equal(
+    resolveBoardDeleteAction({
+      panel: panelWithMedia,
+      layerId: null,
+      selectedArtworkTarget: 'base',
+      boardMode: 'resize',
+    }),
+    'clear-base-media'
+  );
+
+  // Move mode on empty panel -> noop (never delete panel accidentally)
+  assert.equal(
+    resolveBoardDeleteAction({
+      panel: emptyPanel,
+      layerId: null,
+      selectedArtworkTarget: 'base',
+      boardMode: 'move',
+    }),
+    'noop'
+  );
+
+  // Resize mode on panel box itself -> delete panel
+  assert.equal(
+    resolveBoardDeleteAction({
+      panel: panelWithMedia,
+      layerId: null,
+      selectedArtworkTarget: null,
+      boardMode: 'resize',
+    }),
+    'delete-panel'
+  );
+
+  // Selected bubble -> delete bubble
+  assert.equal(
+    resolveBoardDeleteAction({
+      panel: null,
+      bubbleId: 'bbl_1',
+      layerId: null,
+      selectedArtworkTarget: null,
+      boardMode: 'resize',
+    }),
+    'delete-bubble'
+  );
+});
+
+test('parseChatSlashCommand and resolveDirectQwenWorkflowId route /generate and /edit to Qwen 2.1', () => {
+  assert.deepEqual(
+    parseChatSlashCommand('  /generate Wide rainy harbor, ink and watercolor  '),
+    { command: 'generate', prompt: 'Wide rainy harbor, ink and watercolor' }
+  );
+  assert.deepEqual(
+    parseChatSlashCommand('/EDIT Make the sky golden sunset'),
+    { command: 'edit', prompt: 'Make the sky golden sunset' }
+  );
+  assert.deepEqual(parseChatSlashCommand('/generate'), { command: 'generate', prompt: '' });
+  assert.equal(parseChatSlashCommand('/generating something'), null);
+  assert.equal(parseChatSlashCommand('Bonjour assistant'), null);
+
+  const workflows = [
+    { id: 'sdxl-base', name: 'SDXL Base', loadImageCount: 0 },
+    { id: 'qwen-21-turbo-gen', name: 'Qwen 2.1 Turbo Gen', loadImageCount: 0 },
+    { id: 'flux-edit', name: 'Flux I2I', loadImageCount: 1 },
+    { id: 'qwen-21-edit', name: 'Qwen 2.1 Edit', loadImageCount: 1 },
+  ];
+  assert.equal(
+    resolveDirectQwenWorkflowId(workflows, { defaultWorkflowId: 'sdxl-base' }, 'generate'),
+    'qwen-21-turbo-gen'
+  );
+  assert.equal(
+    resolveDirectQwenWorkflowId(workflows, { defaultI2iWorkflowId: 'flux-edit' }, 'edit'),
+    'qwen-21-edit'
+  );
+});
 

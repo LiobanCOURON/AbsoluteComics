@@ -200,3 +200,37 @@ export function computeCornerScaleZoom(origZoom, centerX, centerY, startX, start
   return clampZoom((Number(origZoom) || 1) * ratio);
 }
 
+/**
+ * Resolves what pressing Suppr / Delete on the board should do:
+ *   - `'remove-layer'` when an overlay compositing layer is selected;
+ *   - `'clear-base-media'` when the panel's background media (`Fond`) is
+ *     targeted (via `selectedArtworkTarget === 'base'` or `boardMode === 'move'`)
+ *     and the panel actually has a `mediaId`;
+ *   - `'noop'` in `move` mode / `base` target when the panel has no `mediaId`
+ *     (never delete the panel itself when targeting media);
+ *   - `'delete-panel'` when a panel frame is selected in `resize` mode;
+ *   - `'delete-bubble'` when a bubble is selected.
+ */
+export function resolveBoardDeleteAction({
+  panel = null,
+  bubbleId = null,
+  layerId = null,
+  selectedArtworkTarget = null,
+  boardMode = 'resize',
+} = {}) {
+  if (panel && layerId) {
+    const hasLayer =
+      !Array.isArray(panel.imageLayers) || panel.imageLayers.some((l) => l.id === layerId);
+    if (hasLayer) return 'remove-layer';
+  }
+  if (panel && (selectedArtworkTarget === 'base' || boardMode === 'move')) {
+    return panel.mediaId ? 'clear-base-media' : 'noop';
+  }
+  if (panel) {
+    return 'delete-panel';
+  }
+  if (bubbleId) {
+    return 'delete-bubble';
+  }
+  return 'noop';
+}

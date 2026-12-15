@@ -1,5 +1,6 @@
 import { getFormatPreset } from '/shared/formats.mjs';
 import { computePanelComfyDimensions } from '/shared/comfy-math.mjs';
+import { parseChatSlashCommand } from '/shared/chat-commands.mjs';
 import {
   MAX_PANEL_LAYERS,
   LAYER_ZOOM_MIN,
@@ -44,7 +45,7 @@ import {
 } from '/shared/panel-geometry.mjs';
 import { apiRequest, readFileAsBase64, resolveMediaUrl } from '../api.js';
 import { renderPageToCanvas } from '../compositor.js';
-import { escapeHtml, showToast } from '../ui-helpers.js';
+import { escapeHtml, openModal, showToast } from '../ui-helpers.js';
 import { openAiSettingsModal } from '../modals/ai-settings-modal.js';
 
 let activeContextMenuEl = null;
@@ -564,6 +565,7 @@ export function renderBoardView(container, state, actions) {
   const selectedPanel = pagePanels.find((p) => p.id === state.selectedPanelId) || null;
   const selectedBubble = pageBubbles.find((b) => b.id === state.selectedBubbleId) || null;
   const selectedLayerId = state.selectedLayerId || null;
+  const selectedArtworkTarget = state.selectedArtworkTarget || null;
   const docks = state.docks || { media: true, bubbles: true, chat: true };
   const mediaTab = state.mediaTab || 'all';
   const rightTab = state.rightTab || 'chat';
@@ -1115,7 +1117,7 @@ export function renderBoardView(container, state, actions) {
               ${
                 rightTab === 'chat'
                   ? renderChatDockHtml(ws, pagePanels, selectedPanel, state, activePage)
-                  : `<div class="dock-scroll">${renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels, selectedLayerId, boardMode)}</div>`
+                  : `<div class="dock-scroll">${renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels, selectedLayerId, boardMode, selectedArtworkTarget)}</div>`
               }
             </aside>
           `
@@ -1255,7 +1257,7 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state, activePage = n
         id="chat-prompt-input"
         class="textarea"
         rows="2"
-        placeholder="Demander conseil, voir une planche ou générer une case…"
+        placeholder="Message IA, ou /generate … / /edit … (direct Qwen 2.1)"
         aria-label="Message pour l'assistant IA"
         ${busyAttr}
       >${escapeHtml(textareaValue)}</textarea>
@@ -1299,7 +1301,7 @@ function makeLayerId(index = 0) {
  * (reduce AND enlarge), fit, stacking order and removal. The selected layer
  * can also be dragged directly on the board in Déplacer mode.
  */
-function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode) {
+function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode, selectedArtworkTarget = null) {
   const layers = Array.isArray(selectedPanel.imageLayers) ? selectedPanel.imageLayers : [];
   const selectedLayer = layers.find((l) => l.id === selectedLayerId) || null;
   const assetOptions = ws.mediaAssets
@@ -1312,8 +1314,9 @@ function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode)
   const baseAsset = selectedPanel.mediaId
     ? ws.mediaAssets.find((m) => m.id === selectedPanel.mediaId) || null
     : null;
+  const isBaseSelected = !selectedLayerId && (selectedArtworkTarget === 'base' || boardMode === 'move');
   const baseRowHtml = selectedPanel.mediaId
-    ? `<div class="layer-row is-base-row ${!selectedLayerId ? 'is-selected' : ''}" data-select-base-artwork role="button" tabindex="0" title="Cliquer pour sélectionner l'image de fond">
+    ? `<div class="layer-row is-base-row ${isBaseSelected ? 'is-selected' : ''}" data-select-base-artwork role="button" tabindex="0" title="Cliquer pour sélectionner l'image de fond">
         <span class="layer-row-order">F</span>
         <span class="layer-row-title">Fond · ${escapeHtml(baseAsset?.title || (selectedPanel.mediaPath || '').split('/').pop() || 'Image')}</span>
         <span class="layer-row-zoom tabular">${selectedPanel.imageZoom ?? 1}×</span>
@@ -1399,7 +1402,7 @@ function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode)
   `;
 }
 
-function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels, selectedLayerId = null, boardMode = 'resize') {
+function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels, selectedLayerId = null, boardMode = 'resize', selectedArtworkTarget = null) {
   if (selectedPanel) {
     const comfyDims = computePanelComfyDimensions(selectedPanel, activePage, 1024);
     const panelVerts = parsePolygonVertices(selectedPanel.clipPolygon);
@@ -1503,6 +1506,11 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
         <div style="display:flex;gap:8px;align-items:center;">
           <label class="btn btn-sm" for="pnl-upload-file" style="margin:0;flex:1;">Importer comme fond</label>
           <input id="pnl-upload-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+          ${
+            selectedPanel.mediaId
+              ? `<button type="button" class="btn btn-sm" id="btn-pnl-clear-media" title="Retirer l'image de fond de cette case sans la supprimer de la bibliothèque">Retirer le fond</button>`
+              : ''
+          }
         </div>
         <div class="field">
           <label for="pnl-fit">Ajustement</label>
@@ -1526,7 +1534,7 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
         </div>
       </div>
 
-      ${renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode)}
+      ${renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode, selectedArtworkTarget)}
 
       <div class="inspector-group">
         <button type="button" class="btn btn-danger btn-sm" id="btn-delete-panel">Supprimer cette case</button>
@@ -2001,16 +2009,35 @@ function bindBoardEvents(
     }
   });
 
-  // Media deletion used by both the card context menu and the Suppr shortcut:
-  // the backend detaches panels/cover then removes the file from disk.
-  const deleteMediaAssetById = async (assetId) => {
-    try {
-      await apiRequest('DELETE', `/api/media/${encodeURIComponent(assetId)}`);
-      showToast('Média supprimé.', 'success');
-      await actions.refreshWorkspace(activePage?.id);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+  // Explicit permanent library deletion (context menu only, confirmed via
+  // in-app modal): detaches panels/cover then removes the file from disk.
+  const deleteMediaAssetById = (assetId) => {
+    const asset = ws.mediaAssets.find((m) => m.id === assetId);
+    const label = asset?.title || asset?.relativePath?.split('/').pop() || 'ce média';
+    openModal({
+      title: 'Supprimer de la bibliothèque',
+      bodyHtml: `
+        <p style="margin:0 0 10px;">Voulez-vous supprimer définitivement <strong>${escapeHtml(label)}</strong> de la bibliothèque du projet&nbsp;?</p>
+        <p class="meta-line" style="margin:0 0 16px;">L’image sera retirée de toutes les cases qui l’utilisent et supprimée du disque.</p>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="btn" id="btn-cancel-delete-media">Annuler</button>
+          <button type="button" class="btn btn-danger" id="btn-confirm-delete-media">Supprimer définitivement</button>
+        </div>
+      `,
+      onMount(dialog, close) {
+        dialog.querySelector('#btn-cancel-delete-media')?.addEventListener('click', close);
+        dialog.querySelector('#btn-confirm-delete-media')?.addEventListener('click', async () => {
+          close();
+          try {
+            await apiRequest('DELETE', `/api/media/${encodeURIComponent(assetId)}`);
+            showToast('Média supprimé de la bibliothèque.', 'success');
+            await actions.refreshWorkspace(activePage?.id);
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
+      },
+    });
   };
 
   // Adds a library media as a new compositing layer on an existing panel and
@@ -2124,17 +2151,13 @@ function bindBoardEvents(
   container.querySelectorAll('[data-media-card]').forEach((card) => {
     const mediaId = card.dataset.mediaCard;
     const asset = ws.mediaAssets.find((m) => m.id === mediaId);
-    // Suppr on a focused card (Tab navigation) deletes the asset.
-    card.addEventListener('keydown', (e) => {
-      if (e.key !== 'Delete') return;
-      e.preventDefault();
-      e.stopPropagation();
-      deleteMediaAssetById(mediaId);
-    });
     card.addEventListener('dragstart', (e) => {
       e.dataTransfer?.setData('application/x-ac-media', mediaId);
     });
     card.addEventListener('click', async () => {
+      // Blur the dock card immediately so pressing Suppr afterwards acts on
+      // the placed board artwork rather than staying trapped on a sidebar button.
+      card.blur();
       const target =
         selectedPanel ||
         pagePanels.find((p) => !p.mediaId && !(p.imageLayers || []).length) ||
@@ -2155,7 +2178,7 @@ function bindBoardEvents(
       }
       try {
         await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, { mediaId });
-        actions.selectPanel(target.id, false);
+        actions.selectBaseArtwork(target.id, false);
         await actions.refreshWorkspace(activePage?.id);
         showToast(`Visuel posé sur la case ${target.sortOrder}.`, 'success');
       } catch (err) {
@@ -2192,7 +2215,7 @@ function bindBoardEvents(
               return;
             }
             await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, { mediaId });
-            actions.selectPanel(target.id, false);
+            actions.selectBaseArtwork(target.id, false);
             await actions.refreshWorkspace(activePage?.id);
             showToast(`Image de fond définie sur la case ${target.sortOrder}.`, 'success');
           },
@@ -2203,7 +2226,7 @@ function bindBoardEvents(
         },
         { separator: true },
         {
-          label: 'Supprimer le média',
+          label: 'Supprimer définitivement de la bibliothèque',
           danger: true,
           onSelect: () => deleteMediaAssetById(mediaId),
         },
@@ -2214,6 +2237,7 @@ function bindBoardEvents(
   container.querySelectorAll('[data-stack-media]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
+      btn.blur();
       const mediaId = btn.dataset.stackMedia;
       const target =
         selectedPanel ||
@@ -2270,7 +2294,7 @@ function bindBoardEvents(
       }
       try {
         await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, { mediaId });
-        actions.selectPanel(panelId, false);
+        actions.selectBaseArtwork(panelId, false);
         await actions.refreshWorkspace(activePage?.id);
         showToast('Visuel assigné à la case.', 'success');
       } catch (err) {
@@ -2324,7 +2348,7 @@ function bindBoardEvents(
             offsetY: panel.imageOffsetY || 0,
           };
           applyArtworkBoxToEl(hit.imgEl, url, surfW, surfH, model);
-          actions.selectPanel(panelId, false);
+          actions.selectBaseArtwork(panelId, false);
           if (selectedPanel?.id === panelId && !state.selectedLayerId) {
             syncTransformBoxDom(parentEl, panel, contentW, contentH, hit.imgEl, url, model, 'Fond');
           }
@@ -2443,6 +2467,20 @@ function bindBoardEvents(
             },
           });
         }
+        items.push({
+          label: 'Retirer l’image de fond',
+          onSelect: async () => {
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+              mediaId: null,
+              imageZoom: 1,
+              imageOffsetX: 0,
+              imageOffsetY: 0,
+            });
+            actions.selectPanel(panelId, false);
+            await actions.refreshWorkspace(activePage?.id);
+            showToast('Image de fond retirée de la case (conservée dans la bibliothèque).');
+          },
+        });
       }
 
       if (panel.clipPolygon) {
@@ -2750,6 +2788,7 @@ function bindBoardEvents(
             await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
               imageZoom: latestZoom,
             });
+            actions.selectBaseArtwork(panelId, false);
           }
           await actions.refreshWorkspace(activePage?.id);
         } catch (err) {
@@ -2877,13 +2916,14 @@ function bindBoardEvents(
         if (panel.mediaAnchor && panel.mediaAnchor !== 'free') {
           const startX = e.clientX;
           const startY = e.clientY;
-          const hadLayerSelection = Boolean(state.selectedLayerId);
+          const hadBaseNotSelected =
+            state.selectedArtworkTarget !== 'base' || Boolean(state.selectedLayerId);
           const onUp = (ue) => {
             window.removeEventListener('mouseup', onUp);
             if (Math.hypot(ue.clientX - startX, ue.clientY - startY) > 5) {
               showToast('Position du média fixée (clic droit pour libérer).');
-            } else if (selectionChanged || hadLayerSelection) {
-              actions.selectPanel(panelId);
+            } else if (selectionChanged || hadBaseNotSelected) {
+              actions.selectBaseArtwork(panelId);
             }
           };
           window.addEventListener('mouseup', onUp);
@@ -2898,7 +2938,8 @@ function bindBoardEvents(
         const { surfW, surfH } = getPanelSurfaceDims(panel, contentW, contentH);
         const surfRect = surface.getBoundingClientRect();
         const url = panel.mediaPath ? resolveMediaUrl(panel.mediaPath) : '';
-        const hadLayerSelection = Boolean(state.selectedLayerId);
+        const hadBaseNotSelected =
+          state.selectedArtworkTarget !== 'base' || Boolean(state.selectedLayerId);
         let latestOffX = origOffX;
         let latestOffY = origOffY;
         let moved = false;
@@ -2935,10 +2976,10 @@ function bindBoardEvents(
               imageOffsetX: latestOffX,
               imageOffsetY: latestOffY,
             });
-            actions.selectPanel(panelId, false);
+            actions.selectBaseArtwork(panelId, false);
             await actions.refreshWorkspace(activePage?.id);
-          } else if (selectionChanged || hadLayerSelection) {
-            actions.selectPanel(panelId);
+          } else if (selectionChanged || hadBaseNotSelected) {
+            actions.selectBaseArtwork(panelId);
           }
         };
 
@@ -3820,6 +3861,12 @@ function bindBoardEvents(
       return;
     }
 
+    const slashCmd = parseChatSlashCommand(message);
+    if (slashCmd && !slashCmd.prompt) {
+      showToast(`Indiquez votre texte après /${slashCmd.command}.`, 'error');
+      return;
+    }
+
     const target = selectedPanel || pagePanels[0] || null;
     const activePageNumber = activePage?.pageNumber || ws.pages[0]?.pageNumber || 1;
     const activeContextMediaId = state.chatContextMediaId || null;
@@ -3828,7 +3875,11 @@ function bindBoardEvents(
     chatDraftText = '';
     chatBusy = true;
     chatPendingUserText = message;
-    chatBusyStatus = 'Réflexion en cours…';
+    chatBusyStatus = slashCmd
+      ? slashCmd.command === 'edit'
+        ? 'Édition directe via Qwen 2.1…'
+        : 'Génération directe via Qwen 2.1…'
+      : 'Réflexion en cours…';
 
     // Verrouiller et griser la chatbox immédiatement (avant l'appel réseau refreshWorkspace) pour éviter tout double-envoi/spam.
     const composerEl = container.querySelector('.chat-composer');
@@ -3856,7 +3907,7 @@ function bindBoardEvents(
 
     try {
       const pageSnapshots = {};
-      if (activePage) {
+      if (!slashCmd && activePage) {
         try {
           const activeSnap = await renderWorkspacePageSnapshot(ws, activePage.pageNumber);
           if (activeSnap) pageSnapshots[String(activePage.pageNumber)] = activeSnap;
@@ -4064,10 +4115,27 @@ function bindBoardEvents(
     });
 
     container.querySelector('#pnl-media-select')?.addEventListener('change', async (e) => {
-      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
-        mediaId: e.target.value || null,
-      });
+      const nextMediaId = e.target.value || null;
+      const patch = nextMediaId
+        ? { mediaId: nextMediaId }
+        : { mediaId: null, imageZoom: 1, imageOffsetX: 0, imageOffsetY: 0 };
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, patch);
+      if (!nextMediaId) {
+        actions.selectPanel(selectedPanel.id, false);
+      }
       await actions.refreshWorkspace(activePage?.id);
+    });
+
+    container.querySelector('#btn-pnl-clear-media')?.addEventListener('click', async () => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        mediaId: null,
+        imageZoom: 1,
+        imageOffsetX: 0,
+        imageOffsetY: 0,
+      });
+      actions.selectPanel(selectedPanel.id, false);
+      await actions.refreshWorkspace(activePage?.id);
+      showToast('Image de fond retirée de la case (conservée dans la bibliothèque).');
     });
 
     container.querySelector('#pnl-anchor')?.addEventListener('change', async (e) => {
@@ -4219,11 +4287,12 @@ function bindBoardEvents(
     });
 
     container.querySelectorAll('[data-select-base-artwork]').forEach((row) => {
-      row.addEventListener('click', () => actions.selectPanel(selectedPanel.id));
+      row.addEventListener('click', () => actions.selectBaseArtwork(selectedPanel.id));
       row.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          actions.selectPanel(selectedPanel.id);
+          e.stopPropagation();
+          actions.selectBaseArtwork(selectedPanel.id);
         }
       });
     });
@@ -4233,6 +4302,7 @@ function bindBoardEvents(
       row.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
+          e.stopPropagation();
           actions.selectLayer(row.dataset.layerRow);
         }
       });

@@ -441,6 +441,16 @@ button {
   min-height: 70px;
 }
 
+.input:disabled,
+.select:disabled,
+.textarea:disabled {
+  background: var(--bg-surface);
+  border-color: var(--border-hairline);
+  color: var(--ink-muted);
+  cursor: not-allowed;
+  opacity: 0.82;
+}
+
 .meta-line {
   display: flex;
   flex-wrap: wrap;
@@ -1055,6 +1065,26 @@ button {
 
 .bristol-content-frame {
   position: absolute;
+}
+
+.board-snap-guide {
+  position: absolute;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.board-snap-guide-v {
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1.5px dashed var(--select-blue);
+}
+
+.board-snap-guide-h {
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 1.5px dashed var(--select-blue);
 }
 
 .board-panel {
@@ -1816,6 +1846,23 @@ button {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transition: background-color 140ms var(--ease-settle);
+}
+
+.chat-composer.is-busy {
+  background: var(--bg-surface);
+}
+
+.chat-composer.is-busy .chat-context-chip,
+.chat-composer.is-busy .chat-target-note {
+  opacity: 0.6;
+}
+
+.chat-composer.is-busy .btn-primary:disabled {
+  background: var(--bg-surface-alt);
+  border-color: var(--border-hairline);
+  color: var(--ink-secondary);
+  opacity: 1;
 }
 
 .chat-target-note {

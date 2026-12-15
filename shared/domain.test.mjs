@@ -40,6 +40,7 @@ import {
   computeObliqueSiblingAdaptation,
   computeOrphanedConversionRestores,
   computePanelShapeOverflow,
+  computePanelSnap,
   computeRectShapeSiblingAdaptation,
   findPanelAtPoint,
   fixedGapPctForPage,
@@ -1245,5 +1246,65 @@ test('computePanelShapeOverflow tient compte du ratio largeur/hauteur', () => {
   assert.ok(ovTall.right > 38 && ovTall.right < 42, `right overflow = ${ovTall.right}`);
   assert.equal(ovTall.left, 0);
 });
+
+test('computePanelSnap aligne largeur/hauteur avec les cases au-dessus/en-dessous sans forcer hors seuil', () => {
+  const panels = [
+    { id: 'top1', x: 0, y: 0, w: 58, h: 46 },
+    { id: 'top2', x: 60.4, y: 0, w: 39.6, h: 42 },
+    { id: 'bot1', x: 0, y: 48.4, w: 48.8, h: 51.6 },
+    { id: 'bot2', x: 51.2, y: 48.4, w: 48.8, h: 51.6 },
+  ];
+
+  // Resize east edge of top1 near bot1's right edge (48.8) -> snaps cleanly + returns vertical guide
+  const snapEast = computePanelSnap(
+    panels,
+    'top1',
+    { x: 0, y: 0, w: 49.7, h: 46 },
+    { mode: 'resize', dir: 'e', thresholdPct: 1.4 }
+  );
+  assert.deepEqual(snapEast.rect, { x: 0, y: 0, w: 48.8, h: 46 });
+  assert.deepEqual(snapEast.guides, { x: 48.8, y: null });
+
+  // Moving past the threshold does NOT force position
+  const pastEast = computePanelSnap(
+    panels,
+    'top1',
+    { x: 0, y: 0, w: 46.2, h: 46 },
+    { mode: 'resize', dir: 'e', thresholdPct: 1.4 }
+  );
+  assert.deepEqual(pastEast.rect, { x: 0, y: 0, w: 46.2, h: 46 });
+  assert.deepEqual(pastEast.guides, { x: null, y: null });
+
+  // Resize south edge of top1 near top2's bottom edge (42) -> snaps height cleanly
+  const snapSouth = computePanelSnap(
+    panels,
+    'top1',
+    { x: 0, y: 0, w: 58, h: 42.9 },
+    { mode: 'resize', dir: 's', thresholdPct: 1.4 }
+  );
+  assert.deepEqual(snapSouth.rect, { x: 0, y: 0, w: 58, h: 42 });
+  assert.deepEqual(snapSouth.guides, { x: null, y: 42 });
+
+  // Dragging in move mode snaps left/right/top/bottom edges within threshold
+  const snapMove = computePanelSnap(
+    panels,
+    'top1',
+    { x: 50.5, y: 1.0, w: 25, h: 25 },
+    { mode: 'move', thresholdPct: 1.4 }
+  );
+  assert.deepEqual(snapMove.rect, { x: 51.2, y: 0, w: 25, h: 25 });
+  assert.deepEqual(snapMove.guides, { x: 51.2, y: 0 });
+
+  // Disabled (Alt held) preserves exact input rect without snapping
+  const bypassed = computePanelSnap(
+    panels,
+    'top1',
+    { x: 0, y: 0, w: 49.7, h: 46 },
+    { mode: 'resize', dir: 'e', thresholdPct: 1.4, disabled: true }
+  );
+  assert.deepEqual(bypassed.rect, { x: 0, y: 0, w: 49.7, h: 46 });
+  assert.deepEqual(bypassed.guides, { x: null, y: null });
+});
+
 
 

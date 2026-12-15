@@ -2392,6 +2392,151 @@ export function computeCanonicalGapRealignment(
   return updates;
 }
 
+/**
+ * Magnetic alignment snap for a panel being moved or resized.
+ * Aligns edges (`left`, `right`, `top`, `bottom`) with sibling panels' edges
+ * (above/below/beside) and page bounds (0, 100) only when within `thresholdPct`.
+ * Moving further past the threshold releases smoothly without forcing position.
+ *
+ * @param {Array<{id: string, x: number, y: number, w: number, h: number}>} panels
+ * @param {string} targetPanelId
+ * @param {{x: number, y: number, w: number, h: number}} rect
+ * @param {{mode?: 'move'|'resize', dir?: string, thresholdPct?: number, minSize?: number, disabled?: boolean}} opts
+ * @returns {{rect: {x: number, y: number, w: number, h: number}, guides: {x: number|null, y: number|null}}}
+ */
+export function computePanelSnap(
+  panels,
+  targetPanelId,
+  rect,
+  { mode = 'resize', dir = 'se', thresholdPct = 1.4, minSize = 8, disabled = false } = {}
+) {
+  const base = {
+    x: round1(clamp(Number(rect?.x) || 0, 0, 100 - minSize)),
+    y: round1(clamp(Number(rect?.y) || 0, 0, 100 - minSize)),
+    w: round1(clamp(Number(rect?.w) || minSize, minSize, 100)),
+    h: round1(clamp(Number(rect?.h) || minSize, minSize, 100)),
+  };
+  base.w = round1(clamp(base.w, minSize, 100 - base.x));
+  base.h = round1(clamp(base.h, minSize, 100 - base.y));
+
+  if (disabled || !Array.isArray(panels)) {
+    return { rect: base, guides: { x: null, y: null } };
+  }
+
+  const xTargets = [0, 100];
+  const yTargets = [0, 100];
+  for (const p of panels) {
+    if (!p || p.id === targetPanelId) continue;
+    const px = Number(p.x);
+    const py = Number(p.y);
+    const pw = Number(p.w);
+    const ph = Number(p.h);
+    if (![px, py, pw, ph].every(Number.isFinite)) continue;
+    xTargets.push(round1(px), round1(px + pw));
+    yTargets.push(round1(py), round1(py + ph));
+  }
+
+  const findClosestTarget = (value, targets, maxDist) => {
+    let bestTarget = null;
+    let bestDist = maxDist + 1e-6;
+    for (const t of targets) {
+      const dist = Math.abs(t - value);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestTarget = t;
+      }
+    }
+    return bestTarget;
+  };
+
+  let nx = base.x;
+  let ny = base.y;
+  let nw = base.w;
+  let nh = base.h;
+  let guideX = null;
+  let guideY = null;
+
+  if (mode === 'move') {
+    const leftMatch = findClosestTarget(nx, xTargets, thresholdPct);
+    const rightMatch = findClosestTarget(nx + nw, xTargets, thresholdPct);
+    const leftDist = leftMatch !== null ? Math.abs(leftMatch - nx) : Infinity;
+    const rightDist = rightMatch !== null ? Math.abs(rightMatch - (nx + nw)) : Infinity;
+    if (leftDist <= rightDist && Number.isFinite(leftDist)) {
+      const candX = round1(clamp(leftMatch, 0, 100 - nw));
+      if (Math.abs(candX - leftMatch) <= 0.11) {
+        nx = candX;
+        guideX = leftMatch;
+      }
+    } else if (Number.isFinite(rightDist)) {
+      const candX = round1(clamp(rightMatch - nw, 0, 100 - nw));
+      if (Math.abs(candX + nw - rightMatch) <= 0.11) {
+        nx = candX;
+        guideX = rightMatch;
+      }
+    }
+
+    const topMatch = findClosestTarget(ny, yTargets, thresholdPct);
+    const bottomMatch = findClosestTarget(ny + nh, yTargets, thresholdPct);
+    const topDist = topMatch !== null ? Math.abs(topMatch - ny) : Infinity;
+    const bottomDist = bottomMatch !== null ? Math.abs(bottomMatch - (ny + nh)) : Infinity;
+    if (topDist <= bottomDist && Number.isFinite(topDist)) {
+      const candY = round1(clamp(topMatch, 0, 100 - nh));
+      if (Math.abs(candY - topMatch) <= 0.11) {
+        ny = candY;
+        guideY = topMatch;
+      }
+    } else if (Number.isFinite(bottomDist)) {
+      const candY = round1(clamp(bottomMatch - nh, 0, 100 - nh));
+      if (Math.abs(candY + nh - bottomMatch) <= 0.11) {
+        ny = candY;
+        guideY = bottomMatch;
+      }
+    }
+  } else {
+    const rawDir = String(dir || '');
+    if (rawDir.includes('e')) {
+      const validXTargets = xTargets.filter((t) => t - nx >= minSize && t <= 100);
+      const match = findClosestTarget(nx + nw, validXTargets, thresholdPct);
+      if (match !== null) {
+        nw = round1(match - nx);
+        guideX = match;
+      }
+    } else if (rawDir.includes('w')) {
+      const right = round1(nx + nw);
+      const validXTargets = xTargets.filter((t) => t >= 0 && right - t >= minSize);
+      const match = findClosestTarget(nx, validXTargets, thresholdPct);
+      if (match !== null) {
+        nx = round1(match);
+        nw = round1(right - nx);
+        guideX = match;
+      }
+    }
+
+    if (rawDir.includes('s')) {
+      const validYTargets = yTargets.filter((t) => t - ny >= minSize && t <= 100);
+      const match = findClosestTarget(ny + nh, validYTargets, thresholdPct);
+      if (match !== null) {
+        nh = round1(match - ny);
+        guideY = match;
+      }
+    } else if (rawDir.includes('n')) {
+      const bottom = round1(ny + nh);
+      const validYTargets = yTargets.filter((t) => t >= 0 && bottom - t >= minSize);
+      const match = findClosestTarget(ny, validYTargets, thresholdPct);
+      if (match !== null) {
+        ny = round1(match);
+        nh = round1(bottom - ny);
+        guideY = match;
+      }
+    }
+  }
+
+  return {
+    rect: { x: nx, y: ny, w: nw, h: nh },
+    guides: { x: guideX, y: guideY },
+  };
+}
+
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }

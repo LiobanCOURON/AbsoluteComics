@@ -20,6 +20,7 @@ import {
   computeObliqueSiblingAdaptation,
   computeOrphanedConversionRestores,
   computePanelShapeOverflow,
+  computePanelSnap,
   computeRectShapeSiblingAdaptation,
   findObliqueEdgeIndex,
   findPanelAtPoint,
@@ -1228,7 +1229,7 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state, activePage = n
       ${pendingHtml}
     </div>
 
-    <div class="chat-composer">
+    <div class="chat-composer ${chatBusy ? 'is-busy' : ''}" aria-busy="${chatBusy ? 'true' : 'false'}">
       ${
         contextMedia
           ? `
@@ -1241,7 +1242,7 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state, activePage = n
                   <span>Lancer dans le workflow I2I (img2img)</span>
                 </label>
               </div>
-              <button type="button" class="icon-btn" id="btn-chat-clear-context" aria-label="Retirer l'image du contexte système">×</button>
+              <button type="button" class="icon-btn" id="btn-chat-clear-context" aria-label="Retirer l'image du contexte système" ${busyAttr}>×</button>
             </div>
           `
           : ''
@@ -1261,6 +1262,30 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state, activePage = n
       <button type="button" class="btn btn-primary btn-sm" id="btn-chat-send" style="width:100%;" ${busyAttr}>${chatBusy ? 'Envoi en cours…' : 'Envoyer'}</button>
     </div>
   `;
+}
+
+function clearSnapGuides(frameEl) {
+  if (!frameEl) return;
+  frameEl.querySelectorAll('.board-snap-guide').forEach((g) => g.remove());
+}
+
+function renderSnapGuides(frameEl, guides) {
+  if (!frameEl) return;
+  clearSnapGuides(frameEl);
+  if (guides?.x !== null && guides?.x !== undefined) {
+    const v = document.createElement('div');
+    v.className = 'board-snap-guide board-snap-guide-v';
+    v.dataset.testid = 'snap-guide-v';
+    v.style.left = `${guides.x}%`;
+    frameEl.appendChild(v);
+  }
+  if (guides?.y !== null && guides?.y !== undefined) {
+    const h = document.createElement('div');
+    h.className = 'board-snap-guide board-snap-guide-h';
+    h.dataset.testid = 'snap-guide-h';
+    h.style.top = `${guides.y}%`;
+    frameEl.appendChild(h);
+  }
 }
 
 /** Collision-safe layer id (Date alone can repeat within the same millisecond). */
@@ -2935,8 +2960,17 @@ function bindBoardEvents(
         const dxPct = ((me.clientX - startX) / contentW) * 100;
         const dyPct = ((me.clientY - startY) / contentH) * 100;
         if (Math.abs(dxPct) > 0.3 || Math.abs(dyPct) > 0.3) moved = true;
-        latestX = Math.max(0, Math.min(100 - panel.w, Math.round((origX + dxPct) * 10) / 10));
-        latestY = Math.max(0, Math.min(100 - panel.h, Math.round((origY + dyPct) * 10) / 10));
+        const rawX = Math.max(0, Math.min(100 - panel.w, Math.round((origX + dxPct) * 10) / 10));
+        const rawY = Math.max(0, Math.min(100 - panel.h, Math.round((origY + dyPct) * 10) / 10));
+        const snapped = computePanelSnap(
+          pagePanels,
+          panelId,
+          { x: rawX, y: rawY, w: panel.w, h: panel.h },
+          { mode: 'move', disabled: Boolean(me.altKey) }
+        );
+        latestX = snapped.rect.x;
+        latestY = snapped.rect.y;
+        renderSnapGuides(contentFrame, snapped.guides);
         el.style.left = `${latestX}%`;
         el.style.top = `${latestY}%`;
         if (!fixedGap) return;
@@ -2960,6 +2994,7 @@ function bindBoardEvents(
       const onUp = async () => {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
+        clearSnapGuides(contentFrame);
         if (moved) {
           const dx = Math.round((latestX - origX) * 10) / 10;
           const dy = Math.round((latestY - origY) * 10) / 10;
@@ -3045,12 +3080,19 @@ function bindBoardEvents(
           nh = bottom - ny;
         }
 
-        latestRect = {
+        const rawRect = {
           x: Math.round(nx * 10) / 10,
           y: Math.round(ny * 10) / 10,
           w: Math.round(nw * 10) / 10,
           h: Math.round(nh * 10) / 10,
         };
+        const snapped = computePanelSnap(pagePanels, panelId, rawRect, {
+          mode: 'resize',
+          dir,
+          disabled: Boolean(me.altKey),
+        });
+        latestRect = snapped.rect;
+        renderSnapGuides(contentFrame, snapped.guides);
 
         panelEl.style.left = `${latestRect.x}%`;
         panelEl.style.top = `${latestRect.y}%`;
@@ -3079,6 +3121,7 @@ function bindBoardEvents(
       const onUp = async () => {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
+        clearSnapGuides(contentFrame);
         // Recalage complet : au-delà des adjacentes immédiates, toute ligne de
         // gouttière dérivée (écart dérivé ou chevauchement) est remise à
         // l'écart canonique avant la sauvegarde, et les cases déformées
@@ -3786,6 +3829,29 @@ function bindBoardEvents(
     chatBusy = true;
     chatPendingUserText = message;
     chatBusyStatus = 'Réflexion en cours…';
+
+    // Verrouiller et griser la chatbox immédiatement (avant l'appel réseau refreshWorkspace) pour éviter tout double-envoi/spam.
+    const composerEl = container.querySelector('.chat-composer');
+    const sendBtnEl = container.querySelector('#btn-chat-send');
+    const clearCtxEl = container.querySelector('#btn-chat-clear-context');
+    const i2iChkEl = container.querySelector('#chk-chat-i2i');
+    const clearBtnEl = container.querySelector('#btn-chat-clear');
+    if (composerEl) {
+      composerEl.classList.add('is-busy');
+      composerEl.setAttribute('aria-busy', 'true');
+    }
+    if (inputEl) {
+      inputEl.value = '';
+      inputEl.disabled = true;
+    }
+    if (sendBtnEl) {
+      sendBtnEl.disabled = true;
+      sendBtnEl.textContent = 'Envoi en cours…';
+    }
+    if (clearCtxEl) clearCtxEl.disabled = true;
+    if (i2iChkEl) i2iChkEl.disabled = true;
+    if (clearBtnEl) clearBtnEl.disabled = true;
+
     await actions.refreshWorkspace(activePage?.id);
 
     try {
@@ -4299,9 +4365,12 @@ function bindBoardEvents(
       }
     });
 
-    container.querySelector('#btn-pnl-llm-prompt')?.addEventListener('click', async () => {
+    container.querySelector('#btn-pnl-llm-prompt')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (btn.disabled) return;
       const status = container.querySelector('#pnl-ai-status');
       const scriptText = container.querySelector('#pnl-script').value;
+      btn.disabled = true;
       status.hidden = false;
       status.className = 'status-banner';
       status.textContent = 'Génération du prompt via LLM…';
@@ -4322,6 +4391,8 @@ function bindBoardEvents(
       } catch (err) {
         status.className = 'status-banner is-error';
         status.textContent = err.message;
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -4402,7 +4473,9 @@ function bindBoardEvents(
       syncRefSlots();
     })();
 
-    container.querySelector('#btn-pnl-comfy-gen')?.addEventListener('click', async () => {
+    container.querySelector('#btn-pnl-comfy-gen')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      if (btn.disabled) return;
       const status = container.querySelector('#pnl-ai-status');
       const prompt = container.querySelector('#pnl-prompt').value.trim();
       if (!prompt) {
@@ -4431,6 +4504,7 @@ function bindBoardEvents(
           return;
         }
       }
+      btn.disabled = true;
       status.hidden = false;
       status.className = 'status-banner';
       status.textContent = refCount > 0
@@ -4451,6 +4525,8 @@ function bindBoardEvents(
       } catch (err) {
         status.className = 'status-banner is-error';
         status.textContent = err.message;
+      } finally {
+        btn.disabled = false;
       }
     });
 

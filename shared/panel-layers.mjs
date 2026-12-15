@@ -92,3 +92,111 @@ export function formatPanelLayers(layers) {
 export function removeLayerByMediaId(layers, mediaId) {
   return (layers || []).filter((layer) => layer.mediaId !== mediaId);
 }
+
+/**
+ * Computes the unclipped drawn rectangle { x, y, w, h, centerX, centerY, baseW, baseH, zoom }
+ * of an image inside a panel box (boxW × boxH), using a unified center-offset + zoom model:
+ *   - at zoom = 1, 'contain' fits the image inside the box and 'cover' covers it;
+ *   - zoom scales around the image center (0.15× .. 4×);
+ *   - offsetX / offsetY shift the image center linearly as a percentage of boxW / boxH
+ *     (0 = centered, +25 = shifted right/down by 25% of box size), regardless of zoom or fit.
+ */
+export function computeImageBoxRect(
+  boxW,
+  boxH,
+  imgW,
+  imgH,
+  { fit = 'contain', zoom = 1, offsetX = 0, offsetY = 0 } = {}
+) {
+  const safeBoxW = Math.max(1, Number(boxW) || 1);
+  const safeBoxH = Math.max(1, Number(boxH) || 1);
+  const safeImgW = Math.max(1, Number(imgW) || safeBoxW);
+  const safeImgH = Math.max(1, Number(imgH) || safeBoxH);
+  const safeZoom = clampZoom(zoom ?? 1);
+  const safeOffX = clampOffset(offsetX ?? 0);
+  const safeOffY = clampOffset(offsetY ?? 0);
+
+  const imgRatio = safeImgW / safeImgH;
+  const boxRatio = safeBoxW / safeBoxH;
+
+  let baseW;
+  let baseH;
+  if (fit === 'contain') {
+    if (imgRatio > boxRatio) {
+      baseW = safeBoxW;
+      baseH = baseW / imgRatio;
+    } else {
+      baseH = safeBoxH;
+      baseW = baseH * imgRatio;
+    }
+  } else {
+    if (imgRatio > boxRatio) {
+      baseH = safeBoxH;
+      baseW = baseH * imgRatio;
+    } else {
+      baseW = safeBoxW;
+      baseH = baseW / imgRatio;
+    }
+  }
+
+  const drawW = baseW * safeZoom;
+  const drawH = baseH * safeZoom;
+  const centerX = safeBoxW * (0.5 + safeOffX / 100);
+  const centerY = safeBoxH * (0.5 + safeOffY / 100);
+
+  return {
+    x: centerX - drawW / 2,
+    y: centerY - drawH / 2,
+    w: drawW,
+    h: drawH,
+    centerX,
+    centerY,
+    baseW,
+    baseH,
+    zoom: safeZoom,
+  };
+}
+
+/** Same rectangle expressed as percentages of boxW × boxH for CSS positioning. */
+export function computeImageBoxPct(boxW, boxH, imgW, imgH, model = {}) {
+  const safeBoxW = Math.max(1, Number(boxW) || 1);
+  const safeBoxH = Math.max(1, Number(boxH) || 1);
+  const rect = computeImageBoxRect(safeBoxW, safeBoxH, imgW, imgH, model);
+  return {
+    leftPct: (rect.x / safeBoxW) * 100,
+    topPct: (rect.y / safeBoxH) * 100,
+    widthPct: (rect.w / safeBoxW) * 100,
+    heightPct: (rect.h / safeBoxH) * 100,
+    centerXPct: (rect.centerX / safeBoxW) * 100,
+    centerYPct: (rect.centerY / safeBoxH) * 100,
+    zoom: rect.zoom,
+  };
+}
+
+/** Translates a pointer delta (dxPx, dyPx) inside a box into clamped offsetX/offsetY. */
+export function computeDragOffsetPct(origOffsetX, origOffsetY, dxPx, dyPx, boxW, boxH) {
+  const safeBoxW = Math.max(1, Number(boxW) || 1);
+  const safeBoxH = Math.max(1, Number(boxH) || 1);
+  return {
+    offsetX: clampOffset((Number(origOffsetX) || 0) + (dxPx / safeBoxW) * 100),
+    offsetY: clampOffset((Number(origOffsetY) || 0) + (dyPx / safeBoxH) * 100),
+  };
+}
+
+/**
+ * Computes the new clamped zoom factor while dragging a corner scale handle
+ * around the image center (centerX, centerY). Projects onto the original
+ * corner radial vector so dragging inward shrinks smoothly and dragging
+ * outward enlarges smoothly without sign-flip jumps.
+ */
+export function computeCornerScaleZoom(origZoom, centerX, centerY, startX, startY, currX, currY) {
+  const vx = startX - centerX;
+  const vy = startY - centerY;
+  const origDistSq = vx * vx + vy * vy;
+  if (origDistSq < 1) return clampZoom(origZoom);
+  const origDist = Math.sqrt(origDistSq);
+  const projDist = ((currX - centerX) * vx + (currY - centerY) * vy) / origDist;
+  const ratio = Math.max(0.05, projDist / origDist);
+  return clampZoom((Number(origZoom) || 1) * ratio);
+}
+

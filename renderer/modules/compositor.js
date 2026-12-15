@@ -1,4 +1,5 @@
 import { resolveMediaUrl } from './api.js';
+import { computeImageBoxRect } from '/shared/panel-layers.mjs';
 import {
   buildPolygonShapeSegments,
   buildRectShapeSegments,
@@ -274,37 +275,9 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
   // ("excroissance") paints its artwork over the neighbour's paper. Compositing
   // layers stack over the base image; transparent PNGs keep their alpha.
   const drawImageWithModel = (img, box, model) => {
-    const { fit, zoom, offsetX, offsetY } = model;
     const [boxX, boxY, boxW, boxH] = box;
-    const imgRatio = img.width / img.height;
-    const boxRatio = boxW / boxH;
-    let drawW;
-    let drawH;
-    if (fit === 'contain') {
-      if (imgRatio > boxRatio) {
-        drawW = boxW * zoom;
-        drawH = drawW / imgRatio;
-      } else {
-        drawH = boxH * zoom;
-        drawW = drawH * imgRatio;
-      }
-    } else {
-      if (imgRatio > boxRatio) {
-        drawH = boxH * zoom;
-        drawW = drawH * imgRatio;
-      } else {
-        drawW = boxW * zoom;
-        drawH = drawW / imgRatio;
-      }
-    }
-    // Même formule qu'object-position en CSS (50 % + offset/2) : le rendu exporté
-    // suit le déplacement de l'atelier, y compris les sorties partielles hors cadre
-    // (l'image est rognée par le clip de la case, le fond reste visible).
-    const posXPct = (50 + Number(offsetX || 0) / 2) / 100;
-    const posYPct = (50 + Number(offsetY || 0) / 2) / 100;
-    const dx = boxX + (boxW - drawW) * posXPct;
-    const dy = boxY + (boxH - drawH) * posYPct;
-    ctx.drawImage(img, dx, dy, drawW, drawH);
+    const rect = computeImageBoxRect(boxW, boxH, img.width, img.height, model);
+    ctx.drawImage(img, boxX + rect.x, boxY + rect.y, rect.w, rect.h);
   };
 
   for (let i = 0; i < panels.length; i += 1) {
@@ -325,7 +298,7 @@ export async function renderPageToCanvas(page, panels, bubbles, project, { scale
       }
       // The image covers the shape's full extent (incl. outward bulges),
       // then the panel clip crops it — same extended box as the board.
-      const ov = computePanelShapeOverflow(panel);
+      const ov = computePanelShapeOverflow(panel, pw, ph);
       const boxX = px - (ov.left / 100) * pw;
       const boxY = py - (ov.top / 100) * ph;
       const boxW = pw * (1 + (ov.left + ov.right) / 100);

@@ -419,8 +419,10 @@ export function buildPanelShapeSvgPathData(panel, width = 100, height = 100) {
  * image must paint over that whole extent instead of leaving empty paper.
  * Corner radii never overflow here: forward radii grow the stored rect.
  */
-export function computePanelShapeOverflow(panel) {
+export function computePanelShapeOverflow(panel, width = 100, height = 100) {
   const verts = parsePolygonVertices(panel?.clipPolygon);
+  const scaleX = Math.max(1e-3, (Number(width) || 100) / 100);
+  const scaleY = Math.max(1e-3, (Number(height) || 100) / 100);
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -434,12 +436,38 @@ export function computePanelShapeOverflow(panel) {
   for (const [vx, vy] of verts) consider(vx, vy);
   // Curves and peak apexes always affect the path: the combined rect builder
   // renders rounded corners and curved/peaked edges together, so an edge
-  // excroissance overflows even on a rounded panel.
+  // excroissance overflows even on a rounded panel. Evaluated in target pixel
+  // space then converted back to 0..100 local coords so wide/tall panels match.
   const curves = parseEdgeCurves(panel?.edgeCurves, verts.length);
+  const modes = parseEdgeModes(panel?.edgeModes, verts.length);
   for (let i = 0; i < verts.length; i += 1) {
     if (Math.abs(curves[i]) <= 0.15) continue;
-    const g = computeEdgeGeometry(verts[i], verts[(i + 1) % verts.length], curves[i], 1, 1);
-    consider(g.hx, g.hy);
+    const g = computeEdgeGeometry(verts[i], verts[(i + 1) % verts.length], curves[i], scaleX, scaleY);
+    consider(g.hx / scaleX, g.hy / scaleY);
+    if (modes[i] !== 'peak') {
+      const denomX = g.x0 - 2 * g.cx + g.x1;
+      if (Math.abs(denomX) > 1e-6) {
+        const tx = (g.x0 - g.cx) / denomX;
+        if (tx > 0 && tx < 1) {
+          const mt = 1 - tx;
+          consider(
+            (mt * mt * g.x0 + 2 * mt * tx * g.cx + tx * tx * g.x1) / scaleX,
+            (mt * mt * g.y0 + 2 * mt * tx * g.cy + tx * tx * g.y1) / scaleY
+          );
+        }
+      }
+      const denomY = g.y0 - 2 * g.cy + g.y1;
+      if (Math.abs(denomY) > 1e-6) {
+        const ty = (g.y0 - g.cy) / denomY;
+        if (ty > 0 && ty < 1) {
+          const mt = 1 - ty;
+          consider(
+            (mt * mt * g.x0 + 2 * mt * ty * g.cx + ty * ty * g.x1) / scaleX,
+            (mt * mt * g.y0 + 2 * mt * ty * g.cy + ty * ty * g.y1) / scaleY
+          );
+        }
+      }
+    }
   }
   const f10 = (v) => Math.floor(v * 10) / 10;
   const c10 = (v) => Math.ceil(v * 10) / 10;
@@ -1118,11 +1146,23 @@ function collapseBoxDerivedPoly(sibVerts, sibRadii, dirAxis, opts = {}) {
       partial: false,
     };
   }
-  if (run.length > 4) return null;
-  // Contiguity within the run (cyclic vertex order, no wrap check between
-  // the run's last element and its first).
-  for (let k = 0; k + 1 < run.length; k += 1) {
-    if ((run[k] + 1) % n !== run[k + 1]) return null;
+  if (run.length > 5 || run.length === n) return null;
+  // Contiguity within the run in cyclic vertex order:
+  // Top/right/bottom conversions always stay linearly contiguous in vertex
+  // index order. Only a left-edge conversion (cand.idx === n - 1, dirAxis === 'v')
+  // wraps around from vertex n-1 to vertex 0. Reject wrap-around runs on 'h'
+  // so chamfered oblique corners like '10 0, 100 0, 100 100, 0 100, 0 10'
+  // stay hand-drawn polygons instead of false-collapsing.
+  let cyclicGaps = 0;
+  let linearGaps = 0;
+  for (let k = 0; k < run.length; k += 1) {
+    if (k + 1 < run.length && run[k + 1] !== run[k] + 1) linearGaps += 1;
+    if ((run[k] + 1) % n !== run[(k + 1) % run.length]) cyclicGaps += 1;
+  }
+  if (cyclicGaps > 1) return null;
+  const wrappedLeftEdge = linearGaps > 0;
+  if (wrappedLeftEdge && !(dirAxis === 'v' && run.includes(0) && run.includes(n - 1))) {
+    return null;
   }
   // Knots outside the source chord's span belong to another deformation that
   // shares this side: they are kept and the collapse only clears the in-span
@@ -1164,7 +1204,22 @@ function collapseBoxDerivedPoly(sibVerts, sibRadii, dirAxis, opts = {}) {
       radii[ci] = sibRadii[i] ?? 0;
       polyIdxOfCorner[ci] = i;
     }
-    if (collapsed.length !== [...new Set(collapsed)].length || collapsed.length < 3) return null;
+    if (collapsed.length !== [...new Set(collapsed)].length || collapsed.length < 2) return null;
+    if (collapsed.length === 2) {
+      const missing = [0, 1, 2, 3].filter((ci) => !collapsed.includes(ci));
+      if (Math.abs(CORNERS[missing[0]][perp] - CORNERS[missing[1]][perp]) > 1) return null;
+      const expectedSide = CORNERS[missing[0]][perp] < 50 ? 0 : 100;
+      if (wrappedLeftEdge && expectedSide !== 0) return null;
+      const endVertices = run.filter(
+        (i) => Math.abs(sibVerts[i][tang]) <= 0.6 || Math.abs(sibVerts[i][tang] - 100) <= 0.6
+      );
+      if (endVertices.length === 0) return null;
+      for (const i of endVertices) {
+        if ((sibVerts[i][perp] < 50 ? 0 : 100) !== expectedSide) return null;
+      }
+    } else if (wrappedLeftEdge && lineSide !== null && lineSide !== 0) {
+      return null;
+    }
     const verts = CORNERS.map((c) => [c[0], c[1]]);
     // Les côtés non reconstruits reportent la courbe et le mode de l'arête du
     // poly qui part du coin correspondant (le V en mode peak d'une autre
@@ -1237,9 +1292,14 @@ export function computeRectShapeSiblingAdaptation(
     edgeModes = null,
     mirrorEdges = true,
     prevCurves = null,
+    pageWidth = 100,
+    pageHeight = 100,
   } = {}
 ) {
   if (!fixedGap) return [];
+  const sxPage = Math.max(1, Number(pageWidth) || 100) / 100;
+  const syPage = Math.max(1, Number(pageHeight) || 100) / 100;
+  const avgPageScale = (sxPage + syPage) / 2;
   const detectMax = Math.max(maxGap, resolveFixedGapPct(gapPct) + 1.5);
   const edited = panels.find((p) => p.id === editedPanelId);
   if (!edited) return [];
@@ -1303,16 +1363,17 @@ export function computeRectShapeSiblingAdaptation(
     return [dy / len, -dx / len];
   };
 
-  // Page-space geometry of one edge: endpoints, outward unit normal and the
-  // pixel depth of a curve value. The rendered bulge is curve × (w+h)/200
-  // (buildRectShapeSegments bulgeScale), so two panels of different sizes
-  // need different curve values to draw parallel curves across a gutter.
+  // Isotropic pixel-space geometry of one edge: endpoints, outward unit
+  // normal, and the pixel depth per curve unit. Working in (pageWidth,
+  // pageHeight) pixel space keeps the perpendicular gutter thickness identical
+  // across flat, slope, shoulder and apex even on non-square pages (A4, manga).
+  const isoPoint = (panel, v) => [
+    (panel.x + (v[0] * panel.w) / 100) * sxPage,
+    (panel.y + (v[1] * panel.h) / 100) * syPage,
+  ];
   const pageEdge = (panel, p0, p1) => {
-    const sx = panel.w / 100;
-    const sy = panel.h / 100;
-    const P = (v) => [panel.x + v[0] * sx, panel.y + v[1] * sy];
-    const pp0 = P(p0);
-    const pp1 = P(p1);
+    const pp0 = isoPoint(panel, p0);
+    const pp1 = isoPoint(panel, p1);
     const dx = pp1[0] - pp0[0];
     const dy = pp1[1] - pp0[1];
     const len = Math.hypot(dx, dy) || 1;
@@ -1321,7 +1382,7 @@ export function computeRectShapeSiblingAdaptation(
       p1: pp1,
       mid: [(pp0[0] + pp1[0]) / 2, (pp0[1] + pp1[1]) / 2],
       n: [dy / len, -dx / len],
-      bulgeScale: (sx + sy) / 2,
+      bulgeScale: ((panel.w * sxPage) / 100 + (panel.h * syPage) / 100) / 2,
     };
   };
   const RECT_EDGE_VERTS = [
@@ -1418,8 +1479,8 @@ export function computeRectShapeSiblingAdaptation(
   ];
 
   const pageToLocal = (panel, pt) => [
-    ((pt[0] - panel.x) * 100) / panel.w,
-    ((pt[1] - panel.y) * 100) / panel.h,
+    ((pt[0] / sxPage - panel.x) * 100) / panel.w,
+    ((pt[1] / syPage - panel.y) * 100) / panel.h,
   ];
   const inBox = (v) => v[0] >= -0.01 && v[0] <= 100.01 && v[1] >= -0.01 && v[1] <= 100.01;
 
@@ -1508,8 +1569,16 @@ export function computeRectShapeSiblingAdaptation(
         // translated profile with the preserved knots instead of wiping them.
         const dirAxis = Math.abs(dir.n[1]) > 0.5 ? 'h' : 'v';
         const tangPage = dirAxis === 'h' ? 0 : 1;
-        const spanLo = Math.min(srcP0[tangPage], srcP1[tangPage]);
-        const spanHi = Math.max(srcP0[tangPage], srcP1[tangPage]);
+        const srcPct0 = [
+          edited.x + (verts[editedIdx][0] * edited.w) / 100,
+          edited.y + (verts[editedIdx][1] * edited.h) / 100,
+        ];
+        const srcPct1 = [
+          edited.x + (verts[(editedIdx + 1) % verts.length][0] * edited.w) / 100,
+          edited.y + (verts[(editedIdx + 1) % verts.length][1] * edited.h) / 100,
+        ];
+        const spanLo = Math.min(srcPct0[tangPage], srcPct1[tangPage]);
+        const spanHi = Math.max(srcPct0[tangPage], srcPct1[tangPage]);
         // Nœuds hors de l'envergure de cette source : conservés seulement si
         // une AUTRE case déformée les explique (une arête déformée d'elle qui
         // fait face ici et couvre leur position) — sinon ce sont les nœuds
@@ -1692,9 +1761,9 @@ export function computeRectShapeSiblingAdaptation(
                 if (Math.abs(L[c]) < 0.8) L[c] = 0;
                 else if (Math.abs(L[c] - 100) < 0.8) L[c] = 100;
               }
-              const P = [b.x + (L[0] * b.w) / 100, b.y + (L[1] * b.h) / 100];
+              const P = isoPoint(b, L);
               const last = out[out.length - 1];
-              if (last && Math.hypot(P[0] - last.pt[0], P[1] - last.pt[1]) < 0.08) continue;
+              if (last && Math.hypot(P[0] - last.pt[0], P[1] - last.pt[1]) < 0.08 * avgPageScale) continue;
               out.push({ ...m, pt: P });
             }
             return out;
@@ -1721,21 +1790,36 @@ export function computeRectShapeSiblingAdaptation(
             }
             if (!chainLocal.every(inBox)) return false;
             const baseCount = frameVerts.length;
-            const newVerts = [];
-            for (let i = 0; i < baseCount; i += 1) {
-              if (i === cand.idx) newVerts.push(...chainLocal);
-              else if (i === (cand.idx + 1) % baseCount) continue;
-              else newVerts.push([frameVerts[i][0], frameVerts[i][1]]);
+            const extraKnots = chainLocal.length - 2;
+            let newVerts;
+            let newRadii;
+            if (cand.idx === baseCount - 1) {
+              // Wrap-around edge (cand.idx -> 0, e.g. left edge of a box):
+              // chainLocal[0] replaces vertex cand.idx and chainLocal[last]
+              // replaces vertex 0, so keeping indices aligned places vertex 0
+              // first, then vertices 1..cand.idx-1, then chainLocal[0..last-1].
+              newVerts = [
+                chainLocal[chainLocal.length - 1],
+                ...frameVerts.slice(1, cand.idx).map((v) => [v[0], v[1]]),
+                ...chainLocal.slice(0, -1),
+              ];
+              newRadii = [...frameRadii, ...Array(Math.max(0, extraKnots)).fill(0)];
+            } else {
+              newVerts = [];
+              for (let i = 0; i < baseCount; i += 1) {
+                if (i === cand.idx) newVerts.push(...chainLocal);
+                else if (i === (cand.idx + 1) % baseCount) continue;
+                else newVerts.push([frameVerts[i][0], frameVerts[i][1]]);
+              }
+              newRadii = [...frameRadii];
+              if (extraKnots > 0) {
+                newRadii.splice(cand.idx + 1, 0, ...Array(extraKnots).fill(0));
+              }
             }
             const newCurves = [...frameCurves];
             const newModes = [...frameModes];
             newCurves.splice(cand.idx, 1, ...segCurves);
             newModes.splice(cand.idx, 1, ...segCurves.map(() => 'curve'));
-            const newRadii = [...frameRadii];
-            const extraKnots = chainLocal.length - 2;
-            if (extraKnots > 0) {
-              newRadii.splice(cand.idx + 1, 0, ...Array(extraKnots).fill(0));
-            }
             setVertexPatch(newVerts, newCurves, newModes, newRadii, true);
             return true;
           };
@@ -1760,13 +1844,25 @@ export function computeRectShapeSiblingAdaptation(
             const apexInside = 0.5 > lo + 0.02 && 0.5 < hi - 0.02;
             const apexRel = (0.5 - lo) / (hi - lo || 1);
             const dispLen = (d) => Math.hypot(d[0], d[1]);
-            const endpointsClear = dispLen(d0) < 0.05 && dispLen(d1) < 0.05;
+            const endpointsClear = dispLen(d0) < 0.05 * avgPageScale && dispLen(d1) < 0.05 * avgPageScale;
+            const applyScalarToFrame = (scalar) => {
+              const val = clamp(round1(scalar), -28, 28);
+              if (collapsed) {
+                const nextCurves = [...frameCurves];
+                const nextModes = [...frameModes];
+                nextCurves[cand.idx] = val;
+                nextModes[cand.idx] = srcMode;
+                setVertexPatch(frameVerts, nextCurves, nextModes, frameRadii, collapsed.partial);
+              } else {
+                setCurve(entry, cand.idx, val);
+                setMode(entry, cand.idx, srcMode);
+              }
+            };
             const legacyScalar = () => {
               const dMid = dispAt(e.mid);
               const scalar = (dMid[0] * e.n[0] + dMid[1] * e.n[1]) / e.bulgeScale;
-              if (Math.abs(scalar) < 0.05 && !endpointsClear) return;
-              setCurve(entry, cand.idx, clamp(scalar, -28, 28));
-              setMode(entry, cand.idx, srcMode);
+              if (Math.abs(scalar) < 0.05 && !endpointsClear && !collapsed) return;
+              applyScalarToFrame(Math.abs(scalar) < 0.05 ? 0 : scalar);
             };
             const spansMatch = Math.abs(lo) < 0.02 && Math.abs(hi - 1) < 0.02;
             if (spansMatch && apexInside && (srcMode === 'curve' || Math.abs(apexRel - 0.5) < 0.06)) {
@@ -1785,7 +1881,7 @@ export function computeRectShapeSiblingAdaptation(
             for (const en of entries) {
               const pt = en.pt === null ? prof(en.u) : en.on ? prof(clamp(en.u, 0, 1)) : en.pt;
               const last = chain[chain.length - 1];
-              if (last && Math.hypot(pt[0] - last.pt[0], pt[1] - last.pt[1]) < 0.08) continue;
+              if (last && Math.hypot(pt[0] - last.pt[0], pt[1] - last.pt[1]) < 0.08 * avgPageScale) continue;
               chain.push({ u: en.u, on: en.on, pt });
             }
             if (u1r < u0r) chain.reverse();
@@ -1820,9 +1916,18 @@ export function computeRectShapeSiblingAdaptation(
             const P = pointAt(ur);
             const D = [P[0] - e.mid[0], P[1] - e.mid[1]];
             const scalar = (D[0] * e.n[0] + D[1] * e.n[1]) / e.bulgeScale;
-            if (Math.abs(scalar) < 0.05) return;
-            setCurve(entry, cand.idx, clamp(scalar, -28, 28));
-            setMode(entry, cand.idx, srcMode);
+            if (Math.abs(scalar) < 0.05 && !collapsed) return;
+            const val = Math.abs(scalar) < 0.05 ? 0 : clamp(round1(scalar), -28, 28);
+            if (collapsed) {
+              const nextCurves = [...frameCurves];
+              const nextModes = [...frameModes];
+              nextCurves[cand.idx] = val;
+              nextModes[cand.idx] = srcMode;
+              setVertexPatch(frameVerts, nextCurves, nextModes, frameRadii, collapsed.partial);
+            } else {
+              setCurve(entry, cand.idx, val);
+              setMode(entry, cand.idx, srcMode);
+            }
           };
 
           // Locate the part of the profile that stays inside the sibling box
@@ -1891,16 +1996,16 @@ export function computeRectShapeSiblingAdaptation(
           if (uStart + 0.02 < 0.5 && 0.5 < uEnd - 0.02) run.push({ u: 0.5, pt: pointAt(0.5) });
           run.push({ u: uEnd, pt: pointAt(uEnd) });
 
+          const srcFull = Array.from({ length: 129 }, (_, idx) => profileAt(idx / 128));
           const distToSource = (X) => {
             let d = Infinity;
-            for (let i = 0; i <= 160; i += 1) {
-              const P = profileAt(i / 160);
+            for (const P of srcFull) {
               d = Math.min(d, Math.hypot(P[0] - X[0], P[1] - X[1]));
             }
             return d;
           };
           // Keep an endpoint only where the box corner leaves room for it.
-          const safeEnd = (X) => distToSource(X) > Math.max(0, gapAbs - 0.18);
+          const safeEnd = (X) => distToSource(X) > Math.max(0, gapAbs - 0.18 * avgPageScale);
 
           // The run meets the sibling edge either at the source clamp (a flat
           // extension back to the edge endpoint is needed) or on a box side.
@@ -1924,25 +2029,25 @@ export function computeRectShapeSiblingAdaptation(
           const keepStart =
             safeEnd(e.p0) &&
             onEdgeLine(runOrdered[0].pt) &&
-            dist(e.p0, runOrdered[0].pt) > 0.6;
+            dist(e.p0, runOrdered[0].pt) > 0.6 * avgPageScale;
           if (keepStart) chain.push({ u: u0r, pt: e.p0, flat: true });
           for (const m of runOrdered) {
             const last = chain[chain.length - 1];
-            if (last && dist(m.pt, last.pt) < 0.08) continue;
+            if (last && dist(m.pt, last.pt) < 0.08 * avgPageScale) continue;
             chain.push({ u: m.u, pt: m.pt, flat: false });
           }
           const lastRunPt = runOrdered[runOrdered.length - 1].pt;
           const keepEnd =
             safeEnd(e.p1) &&
             onEdgeLine(lastRunPt) &&
-            dist(e.p1, lastRunPt) > 0.6;
+            dist(e.p1, lastRunPt) > 0.6 * avgPageScale;
           if (keepEnd) chain.push({ u: u1r, pt: e.p1, flat: true });
           const snappedChain = snapChain(chain);
           chain.length = 0;
           chain.push(...snappedChain);
-          // Per-segment curve values: quadratic arcs through the true offset
-          // midpoint, straight elsewhere. Computed in final chain order so the
-          // segment normal is the polygon's outward one.
+          // Per-segment curve values: quadratic arcs matching the exact
+          // perpendicular gap across the interior of the segment (avoiding
+          // snapped-corner distortion that inflated one half asymmetrically).
           const segCurves = [];
           for (let s = 0; s + 1 < chain.length; s += 1) {
             const a = chain[s];
@@ -1956,49 +2061,37 @@ export function computeRectShapeSiblingAdaptation(
                 ((P[0] - chordMid[0]) * nSeg[0] + (P[1] - chordMid[1]) * nSeg[1]) / e.bulgeScale;
               const midP = pointAt((a.u + c.u) / 2);
               const midVal = proj(midP);
-              // A quadratic through the apex is flatter than the exact offset
-              // near the shoulders: sample the exact offset and enlarge the
-              // bulge so the follower never cuts into the gutter there.
-              let val0 = midVal;
-              for (let k = 1; k <= 5; k += 1) {
-                const t = k / 6;
-                const uu = a.u + (c.u - a.u) * t;
-                const ratio = proj(pointAt(uu)) / (4 * t * (1 - t));
-                val0 = midVal <= 0 ? Math.min(val0, ratio) : Math.max(val0, ratio);
-              }
-              val = val0;
-              // Refine against the exact source profile: the quadratic must
-              // keep the canonical distance at the shoulders too, not only at
-              // the sampled knots (a plain apex fit leaves the rendered gutter
-              // ~0.15 page% thinner there on a deep boss).
-              if (Math.abs(val) > 0.05 && gapAbs > 0.05) {
+              val = midVal;
+              if (gapAbs > 0.05 * avgPageScale) {
                 const target = gapAbs;
-                for (let it = 0; it < 4; it += 1) {
-                  const bulge = val * e.bulgeScale;
+                let bestV = midVal;
+                let bestErr = Infinity;
+                for (let dv = -3; dv <= 3.001; dv += 0.05) {
+                  const candV = midVal + dv;
+                  const bulge = candV * e.bulgeScale;
                   const ctrl = [
                     chordMid[0] + nSeg[0] * bulge * 2,
                     chordMid[1] + nSeg[1] * bulge * 2,
                   ];
-                  let md = Infinity;
-                  for (let i = 0; i <= 12; i += 1) {
-                    const t = i / 12;
+                  let err = 0;
+                  for (let i = 4; i <= 12; i += 1) {
+                    const t = i / 16;
                     const mt = 1 - t;
                     const qx = mt * mt * a.pt[0] + 2 * mt * t * ctrl[0] + t * t * c.pt[0];
                     const qy = mt * mt * a.pt[1] + 2 * mt * t * ctrl[1] + t * t * c.pt[1];
-                    for (let j = 0; j <= 8; j += 1) {
-                      const P = profileAt(a.u + (c.u - a.u) * (j / 8));
+                    let md = Infinity;
+                    for (const P of srcFull) {
                       const d = Math.hypot(qx - P[0], qy - P[1]);
                       if (d < md) md = d;
                     }
+                    err += (md - target) ** 2;
                   }
-                  if (!Number.isFinite(md) || md <= 1e-6) break;
-                  const factor = target / md;
-                  if (Math.abs(factor - 1) < 0.01) break;
-                  // Positive bulges point towards the source: growing them
-                  // shrinks the gutter, so the correction is inverted.
-                  if (val < 0) val *= factor;
-                  else val /= factor;
+                  if (err < bestErr) {
+                    bestErr = err;
+                    bestV = candV;
+                  }
                 }
+                val = bestV;
               }
               if (Math.abs(val) < 0.05) val = 0;
             }

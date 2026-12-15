@@ -1,3 +1,4 @@
+import { MAX_PANEL_LAYERS } from '/shared/panel-layers.mjs';
 import { apiRequest, readFileAsBase64, resolveMediaUrl } from '../api.js';
 import { escapeHtml, showToast } from '../ui-helpers.js';
 import { openAiSettingsModal } from '../modals/ai-settings-modal.js';
@@ -85,7 +86,11 @@ export function renderLibraryView(container, state, actions) {
                         <div style="display:flex;gap:6px;flex-wrap:wrap;padding-top:6px;">
                           ${
                             activePanel
-                              ? `<button type="button" class="btn btn-primary btn-sm" data-assign-panel="${escapeHtml(asset.id)}">Poser sur case ${activePanel.sortOrder}</button>`
+                              ? activePanel.mediaId || (activePanel.imageLayers || []).length > 0
+                                ? `<button type="button" class="btn btn-primary btn-sm" data-stack-panel="${escapeHtml(asset.id)}">Superposer (case ${activePanel.sortOrder})</button>
+                                   <button type="button" class="btn btn-sm" data-assign-panel="${escapeHtml(asset.id)}">Remplacer fond</button>`
+                                : `<button type="button" class="btn btn-primary btn-sm" data-assign-panel="${escapeHtml(asset.id)}">Poser sur case ${activePanel.sortOrder}</button>
+                                   <button type="button" class="btn btn-sm" data-stack-panel="${escapeHtml(asset.id)}">En couche</button>`
                               : ''
                           }
                           <button type="button" class="btn btn-sm" data-set-cover="${escapeHtml(asset.id)}" ${isCover ? 'disabled' : ''}>
@@ -138,6 +143,36 @@ export function renderLibraryView(container, state, actions) {
           mediaId: btn.dataset.assignPanel,
         });
         showToast('Image assignée à la case active.', 'success');
+        await actions.refreshWorkspace();
+        actions.setView('board');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-stack-panel]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!activePanel) return;
+      const layers = (activePanel.imageLayers || []).map((l) => ({ ...l }));
+      if (layers.length >= MAX_PANEL_LAYERS) {
+        showToast(`Limite de ${MAX_PANEL_LAYERS} couches atteinte pour cette case.`, 'error');
+        return;
+      }
+      const newLayer = {
+        id: `lyr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}_${layers.length}`,
+        mediaId: btn.dataset.stackPanel,
+        fit: 'contain',
+        zoom: 1,
+        offsetX: 0,
+        offsetY: 0,
+      };
+      try {
+        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(activePanel.id)}`, {
+          imageLayers: [...layers, newLayer],
+        });
+        actions.selectLayer(newLayer.id, false);
+        showToast(`Couche superposée sur la case ${activePanel.sortOrder}.`, 'success');
         await actions.refreshWorkspace();
         actions.setView('board');
       } catch (err) {

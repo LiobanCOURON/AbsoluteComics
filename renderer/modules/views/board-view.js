@@ -1,6 +1,14 @@
 import { getFormatPreset } from '/shared/formats.mjs';
 import { computePanelComfyDimensions } from '/shared/comfy-math.mjs';
-import { MAX_PANEL_LAYERS, LAYER_ZOOM_MIN, LAYER_ZOOM_MAX } from '/shared/panel-layers.mjs';
+import {
+  MAX_PANEL_LAYERS,
+  LAYER_ZOOM_MIN,
+  LAYER_ZOOM_MAX,
+  computeCornerScaleZoom,
+  computeDragOffsetPct,
+  computeImageBoxPct,
+  computeImageBoxRect,
+} from '/shared/panel-layers.mjs';
 import {
   applyCornerShapeRect,
   buildPanelShapeSvgPathData,
@@ -19,6 +27,7 @@ import {
   formatCornerRadii,
   formatEdgeModes,
   formatPolygonVertices,
+  formatVertexRadii,
   getInclinationDeg,
   hasCornerRadii,
   hasNonDefaultShape,
@@ -270,6 +279,260 @@ function renderBubblePaletteIcons() {
 let chatComfyBusy = false;
 let chatComfyBusyPrompt = '';
 
+// Cache natural image dimensions keyed by resolved src so DOM artwork boxes
+// match Canvas export geometry synchronously across re-renders.
+const mediaDimsCache = new Map();
+let alphaProbeCanvas = null;
+let alphaProbeCtx = null;
+
+function clampArtworkZoom(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.min(LAYER_ZOOM_MAX, Math.max(LAYER_ZOOM_MIN, n)) * 100) / 100;
+}
+
+function getMediaDims(url, imgEl = null) {
+  if (imgEl && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+    const dims = { w: imgEl.naturalWidth, h: imgEl.naturalHeight };
+    if (url) mediaDimsCache.set(url, dims);
+    const attrSrc = imgEl.getAttribute('src');
+    if (attrSrc) mediaDimsCache.set(attrSrc, dims);
+    return dims;
+  }
+  if (!url) return null;
+  return mediaDimsCache.get(url) || null;
+}
+
+function getPanelSurfaceDims(panel, contentW, contentH) {
+  const baseW = Math.max(1, (panel.w / 100) * contentW);
+  const baseH = Math.max(1, (panel.h / 100) * contentH);
+  const ov = computePanelShapeOverflow(panel, baseW, baseH);
+  return {
+    ov,
+    baseW,
+    baseH,
+    surfW: baseW * (1 + (ov.left + ov.right) / 100),
+    surfH: baseH * (1 + (ov.top + ov.bottom) / 100),
+  };
+}
+
+function buildClipPathTransform(ov, panelPxW, panelPxH) {
+  const hasOverflow = ov.left > 0 || ov.top > 0 || ov.right > 0 || ov.bottom > 0;
+  const rangeX = Math.max(1, ov.maxX - ov.minX);
+  const rangeY = Math.max(1, ov.maxY - ov.minY);
+  const tx = hasOverflow ? ov.left / rangeX : 0;
+  const ty = hasOverflow ? ov.top / rangeY : 0;
+  const sx = 100 / (Math.max(1, panelPxW) * rangeX);
+  const sy = 100 / (Math.max(1, panelPxH) * rangeY);
+  return `translate(${tx.toFixed(6)} ${ty.toFixed(6)}) scale(${sx.toFixed(6)} ${sy.toFixed(6)})`;
+}
+
+function buildArtworkInlineStyle(url, surfW, surfH, model, extra = '') {
+  const dims = url ? mediaDimsCache.get(url) : null;
+  if (!dims) {
+    return `left:0%;top:0%;width:100%;height:100%;object-fit:${model.fit || 'contain'};${extra}`;
+  }
+  const pct = computeImageBoxPct(surfW, surfH, dims.w, dims.h, model);
+  return `left:${pct.leftPct.toFixed(3)}%;top:${pct.topPct.toFixed(3)}%;width:${pct.widthPct.toFixed(3)}%;height:${pct.heightPct.toFixed(3)}%;object-fit:fill;${extra}`;
+}
+
+function applyArtworkBoxToEl(imgEl, url, surfW, surfH, model) {
+  if (!imgEl) return null;
+  const dims = getMediaDims(url, imgEl);
+  if (!dims) return null;
+  const pct = computeImageBoxPct(surfW, surfH, dims.w, dims.h, model);
+  imgEl.style.left = `${pct.leftPct.toFixed(3)}%`;
+  imgEl.style.top = `${pct.topPct.toFixed(3)}%`;
+  imgEl.style.width = `${pct.widthPct.toFixed(3)}%`;
+  imgEl.style.height = `${pct.heightPct.toFixed(3)}%`;
+  imgEl.style.objectFit = 'fill';
+  imgEl.style.transform = '';
+  return { dims, pct };
+}
+
+function resyncSurfaceArtworks(surfaceEl, panel, surfW, surfH) {
+  if (!surfaceEl || !panel) return;
+  const baseImgEl = surfaceEl.querySelector('.board-panel-media');
+  if (baseImgEl && panel.mediaId) {
+    const baseUrl = baseImgEl.getAttribute('src') || (panel.mediaPath ? resolveMediaUrl(panel.mediaPath) : '');
+    applyArtworkBoxToEl(baseImgEl, baseUrl, surfW, surfH, {
+      fit: panel.imageFit === 'contain' ? 'contain' : 'cover',
+      zoom: panel.imageZoom ?? 1,
+      offsetX: panel.imageOffsetX || 0,
+      offsetY: panel.imageOffsetY || 0,
+    });
+  }
+  const layers = Array.isArray(panel.imageLayers) ? panel.imageLayers : [];
+  for (const layerEl of surfaceEl.querySelectorAll('.board-panel-layer')) {
+    const layer = layers.find((l) => l.id === layerEl.dataset.layerId);
+    if (!layer) continue;
+    const layerUrl = layerEl.getAttribute('src') || (layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : '');
+    applyArtworkBoxToEl(layerEl, layerUrl, surfW, surfH, {
+      fit: layer.fit === 'cover' ? 'cover' : 'contain',
+      zoom: layer.zoom ?? 1,
+      offsetX: layer.offsetX || 0,
+      offsetY: layer.offsetY || 0,
+    });
+  }
+}
+
+function computeTransformBoxControls(panel, contentW, contentH, dims, model) {
+  const { ov, baseW: panelPxW, baseH: panelPxH, surfW, surfH } = getPanelSurfaceDims(
+    panel,
+    contentW,
+    contentH
+  );
+  const surfPct = computeImageBoxPct(surfW, surfH, dims.w, dims.h, model);
+  const surfScaleX = 1 + (ov.left + ov.right) / 100;
+  const surfScaleY = 1 + (ov.top + ov.bottom) / 100;
+  const leftPct = -ov.left + surfPct.leftPct * surfScaleX;
+  const topPct = -ov.top + surfPct.topPct * surfScaleY;
+  const widthPct = surfPct.widthPct * surfScaleX;
+  const heightPct = surfPct.heightPct * surfScaleY;
+
+  const imgLeft = (leftPct / 100) * panelPxW;
+  const imgTop = (topPct / 100) * panelPxH;
+  const imgRight = ((leftPct + widthPct) / 100) * panelPxW;
+  const imgBottom = ((topPct + heightPct) / 100) * panelPxH;
+  const imgCx = (imgLeft + imgRight) / 2;
+  const imgCy = (imgTop + imgBottom) / 2;
+
+  const clampPx = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const pad = Math.min(7, Math.max(3, Math.min(panelPxW, panelPxH) / 6));
+  const maxX = Math.max(pad, panelPxW - pad);
+  const maxY = Math.max(pad, panelPxH - pad);
+
+  const corners = {
+    nw: { rawX: imgLeft, rawY: imgTop, sx: -1, sy: -1 },
+    ne: { rawX: imgRight, rawY: imgTop, sx: 1, sy: -1 },
+    se: { rawX: imgRight, rawY: imgBottom, sx: 1, sy: 1 },
+    sw: { rawX: imgLeft, rawY: imgBottom, sx: -1, sy: 1 },
+  };
+  const handles = {};
+  for (const [key, cfg] of Object.entries(corners)) {
+    const x = clampPx(cfg.rawX, pad, maxX);
+    const y = clampPx(cfg.rawY, pad, maxY);
+    const visible = (x - imgCx) * cfg.sx > 4 && (y - imgCy) * cfg.sy > 4;
+    handles[key] = { x, y, visible };
+  }
+
+  let lblTop = clampPx(imgTop + 6, 6, Math.max(6, panelPxH - 24));
+  let lblLeft = clampPx(imgLeft + 6, 6, Math.max(6, panelPxW - 110));
+  if (lblTop < 26 && lblLeft < 32 && panelPxW > 72) {
+    lblLeft = clampPx(32, 6, Math.max(6, panelPxW - 110));
+  }
+
+  return {
+    surfPct,
+    handles,
+    labelPos: { left: lblLeft, top: lblTop },
+    zoom: surfPct.zoom,
+  };
+}
+
+function syncTransformBoxDom(panelEl, panel, contentW, contentH, imgEl, url, model, labelText) {
+  const boxEl = panelEl?.querySelector(`[data-layer-transform-box="${CSS.escape(panel.id)}"]`);
+  const ctrlEl = panelEl?.querySelector(`[data-layer-transform-controls="${CSS.escape(panel.id)}"]`);
+  if (!boxEl && !ctrlEl) return;
+  const dims = getMediaDims(url, imgEl);
+  if (!dims) {
+    if (boxEl) boxEl.hidden = true;
+    if (ctrlEl) ctrlEl.hidden = true;
+    return;
+  }
+  const { surfPct, handles, labelPos, zoom } = computeTransformBoxControls(
+    panel,
+    contentW,
+    contentH,
+    dims,
+    model
+  );
+  if (boxEl) {
+    boxEl.hidden = false;
+    boxEl.style.left = `${surfPct.leftPct.toFixed(3)}%`;
+    boxEl.style.top = `${surfPct.topPct.toFixed(3)}%`;
+    boxEl.style.width = `${surfPct.widthPct.toFixed(3)}%`;
+    boxEl.style.height = `${surfPct.heightPct.toFixed(3)}%`;
+  }
+  if (ctrlEl) {
+    ctrlEl.hidden = false;
+    const lbl = ctrlEl.querySelector('.layer-transform-label');
+    if (lbl) {
+      if (labelText) lbl.textContent = `${labelText} · ${zoom}×`;
+      lbl.style.left = `${labelPos.left.toFixed(1)}px`;
+      lbl.style.top = `${labelPos.top.toFixed(1)}px`;
+    }
+    for (const [corner, pos] of Object.entries(handles)) {
+      const hEl = ctrlEl.querySelector(`[data-scale-corner="${corner}"]`);
+      if (!hEl) continue;
+      hEl.hidden = !pos.visible;
+      hEl.style.left = `${pos.x.toFixed(1)}px`;
+      hEl.style.top = `${pos.y.toFixed(1)}px`;
+    }
+  }
+}
+
+function pickPanelArtworkAtPoint(surfaceEl, clientX, clientY, panel) {
+  const layers = Array.isArray(panel.imageLayers) ? panel.imageLayers : [];
+  let topContainedLayer = null;
+
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    const layer = layers[i];
+    const imgEl = surfaceEl.querySelector(`[data-layer-id="${CSS.escape(layer.id)}"]`);
+    if (!imgEl) continue;
+    const rect = imgEl.getBoundingClientRect();
+    if (
+      clientX < rect.left ||
+      clientX > rect.right ||
+      clientY < rect.top ||
+      clientY > rect.bottom
+    ) {
+      continue;
+    }
+    if (!topContainedLayer) {
+      topContainedLayer = { type: 'layer', layer, imgEl };
+    }
+    if (!imgEl.complete || !imgEl.naturalWidth || !imgEl.naturalHeight) {
+      return { type: 'layer', layer, imgEl };
+    }
+    if (!alphaProbeCanvas) {
+      alphaProbeCanvas = document.createElement('canvas');
+      alphaProbeCanvas.width = 1;
+      alphaProbeCanvas.height = 1;
+      alphaProbeCtx = alphaProbeCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    try {
+      const sx = Math.max(
+        0,
+        Math.min(
+          imgEl.naturalWidth - 1,
+          Math.floor(((clientX - rect.left) / Math.max(1, rect.width)) * imgEl.naturalWidth)
+        )
+      );
+      const sy = Math.max(
+        0,
+        Math.min(
+          imgEl.naturalHeight - 1,
+          Math.floor(((clientY - rect.top) / Math.max(1, rect.height)) * imgEl.naturalHeight)
+        )
+      );
+      alphaProbeCtx.clearRect(0, 0, 1, 1);
+      alphaProbeCtx.drawImage(imgEl, sx, sy, 1, 1, 0, 0, 1, 1);
+      const alpha = alphaProbeCtx.getImageData(0, 0, 1, 1).data[3];
+      if (alpha > 8) {
+        return { type: 'layer', layer, imgEl };
+      }
+    } catch {
+      return { type: 'layer', layer, imgEl };
+    }
+  }
+
+  if (panel.mediaId) {
+    return { type: 'base', imgEl: surfaceEl.querySelector('.board-panel-media') };
+  }
+  return topContainedLayer;
+}
+
 export function renderBoardView(container, state, actions) {
   closeContextMenu();
 
@@ -336,21 +599,30 @@ export function renderBoardView(container, state, actions) {
       ? filteredMedia
           .map(
             (m) => `
-          <button
-            type="button"
-            class="media-dock-card"
-            draggable="true"
-            data-media-card="${escapeHtml(m.id)}"
-            title="Glisser vers une case, cliquer pour l'assigner en image de fond, ou clic droit pour composer/éditer avec IA"
-          >
-            <div class="media-dock-thumb">
-              <img src="${escapeHtml(resolveMediaUrl(m.relativePath))}" alt="${escapeHtml(m.title)}" />
-            </div>
-            <div class="media-dock-info">
-              <span class="media-dock-title">${escapeHtml(m.title)}</span>
-              <span class="media-dock-sub">${escapeHtml(m.prompt || m.relativePath)}</span>
-            </div>
-          </button>
+          <div class="media-dock-item">
+            <button
+              type="button"
+              class="media-dock-card"
+              draggable="true"
+              data-media-card="${escapeHtml(m.id)}"
+              title="Cliquer pour poser/superposer dans la case active, glisser vers une case, ou clic droit"
+            >
+              <div class="media-dock-thumb">
+                <img src="${escapeHtml(resolveMediaUrl(m.relativePath))}" alt="${escapeHtml(m.title)}" />
+              </div>
+              <div class="media-dock-info">
+                <span class="media-dock-title">${escapeHtml(m.title)}</span>
+                <span class="media-dock-sub">${escapeHtml(m.prompt || m.relativePath)}</span>
+              </div>
+            </button>
+            <button
+              type="button"
+              class="media-dock-stack-btn"
+              data-stack-media="${escapeHtml(m.id)}"
+              title="Superposer en nouvelle couche sur la case active"
+              aria-label="Superposer ${escapeHtml(m.title)} en couche"
+            >+</button>
+          </div>
         `
           )
           .join('')
@@ -360,15 +632,12 @@ export function renderBoardView(container, state, actions) {
 
   const clipDefsHtml = pagePanels
     .map((p) => {
-      const path01 = buildPanelShapeSvgPathData(p, 1, 1);
-      const ov = computePanelShapeOverflow(p);
-      const hasOverflow = ov.left > 0 || ov.top > 0 || ov.right > 0 || ov.bottom > 0;
-      const rangeX = ov.maxX - ov.minX;
-      const rangeY = ov.maxY - ov.minY;
-      const tf = hasOverflow
-        ? ` transform="translate(${(ov.left / rangeX).toFixed(4)} ${(ov.top / rangeY).toFixed(4)}) scale(${(100 / rangeX).toFixed(4)} ${(100 / rangeY).toFixed(4)})"`
-        : '';
-      return `<clipPath id="clip-${escapeHtml(p.id)}" clipPathUnits="objectBoundingBox"><path id="clip-path-${escapeHtml(p.id)}" d="${path01}"${tf} /></clipPath>`;
+      const panelPxW = Math.max(1, (p.w / 100) * contentW);
+      const panelPxH = Math.max(1, (p.h / 100) * contentH);
+      const pathPx = buildPanelShapeSvgPathData(p, panelPxW, panelPxH);
+      const ov = computePanelShapeOverflow(p, panelPxW, panelPxH);
+      const tf = ` transform="${buildClipPathTransform(ov, panelPxW, panelPxH)}"`;
+      return `<clipPath id="clip-${escapeHtml(p.id)}" clipPathUnits="objectBoundingBox"><path id="clip-path-${escapeHtml(p.id)}" d="${pathPx}"${tf} /></clipPath>`;
     })
     .join('');
 
@@ -380,7 +649,12 @@ export function renderBoardView(container, state, actions) {
       const verts = parsePolygonVertices(p.clipPolygon);
       const curves = parseEdgeCurves(p.edgeCurves, verts.length);
       const cornerRadii = parseCornerRadii(p.cornerRadii);
-      const path100 = buildPanelShapeSvgPathData(p, 100, 100);
+      const { ov: shapeOverflow, baseW: panelPxW, baseH: panelPxH, surfW, surfH } = getPanelSurfaceDims(
+        p,
+        contentW,
+        contentH
+      );
+      const pathPx = buildPanelShapeSvgPathData(p, panelPxW, panelPxH);
       const borderPx = Math.max(1.8, (p.borderWidth || 2.5) * zoom * 1.45);
       const isBottomRightTriangle =
         p.clipPolygon && !String(p.clipPolygon).trim().startsWith('0 0');
@@ -395,18 +669,22 @@ export function renderBoardView(container, state, actions) {
         .filter(Boolean)
         .join(' ');
 
-      const objPos = `${50 + (p.imageOffsetX || 0) / 2}% ${50 + (p.imageOffsetY || 0) / 2}%`;
-      const imgStyle = `object-fit:${p.imageFit || 'cover'};object-position:${objPos};transform:scale(${p.imageZoom || 1});`;
+      const baseModel = {
+        fit: p.imageFit === 'contain' ? 'contain' : 'cover',
+        zoom: p.imageZoom ?? 1,
+        offsetX: p.imageOffsetX || 0,
+        offsetY: p.imageOffsetY || 0,
+      };
       // Outward curves ("excrescences") extend the shape beyond the panel rect:
       // the surface (and thus the image) covers the extended box, clipped to
-      // the shape — otherwise the bulge stays empty paper.
-      const shapeOverflow = computePanelShapeOverflow(p);
+      // the shape — while overflow:hidden stays active so images never leak out.
+      const imgStyle = imgUrl ? buildArtworkInlineStyle(imgUrl, surfW, surfH, baseModel) : '';
       const overflowStyle =
         shapeOverflow.left > 0 || shapeOverflow.top > 0 || shapeOverflow.right > 0 || shapeOverflow.bottom > 0
           ? `left:${-shapeOverflow.left}%;top:${-shapeOverflow.top}%;width:${100 + shapeOverflow.left + shapeOverflow.right}%;height:${100 + shapeOverflow.top + shapeOverflow.bottom}%;right:auto;bottom:auto;`
           : '';
       const surfaceStyle = nonDefault
-        ? `${overflowStyle}clip-path:url(#clip-${escapeHtml(p.id)});overflow:visible;`
+        ? `${overflowStyle}clip-path:url(#clip-${escapeHtml(p.id)});`
         : `border:${borderPx}px solid #18181b;border-radius:${p.borderRadius || 2}px;`;
 
       const tagPositionStyle = isBottomRightTriangle
@@ -438,14 +716,16 @@ export function renderBoardView(container, state, actions) {
             .map((_, idx) => {
               const p0 = verts[idx];
               const p1 = verts[(idx + 1) % verts.length];
-              const g = computeEdgeGeometry(p0, p1, curves[idx], 1, 1);
+              const g = computeEdgeGeometry(p0, p1, curves[idx], panelPxW / 100, panelPxH / 100);
+              const gxPct = (g.hx / panelPxW) * 100;
+              const gyPct = (g.hy / panelPxH) * 100;
               const isNearFlat = Math.abs(curves[idx]) < 0.2 && !p.clipPolygon;
               const leftExpr = isNearFlat
-                ? `calc(${g.hx}% + ${(-g.nx * 9).toFixed(1)}px)`
-                : `${g.hx}%`;
+                ? `calc(${gxPct.toFixed(2)}% + ${(-g.nx * 9).toFixed(1)}px)`
+                : `${gxPct.toFixed(2)}%`;
               const topExpr = isNearFlat
-                ? `calc(${g.hy}% + ${(-g.ny * 9).toFixed(1)}px)`
-                : `${g.hy}%`;
+                ? `calc(${gyPct.toFixed(2)}% + ${(-g.ny * 9).toFixed(1)}px)`
+                : `${gyPct.toFixed(2)}%`;
               const edgeMode = parseEdgeModes(p.edgeModes, verts.length)[idx];
               return `<div class="handle-curve ${Math.abs(curves[idx]) > 0.2 ? 'is-curved' : ''} ${edgeMode === 'peak' ? 'is-peak' : ''}" data-curve-panel="${escapeHtml(p.id)}" data-curve-idx="${idx}" style="left:${leftExpr};top:${topExpr};" title="Glisser pour déformer ce bord · clic droit : arrondi ↔ droit (pointe)" aria-label="Bord ${idx + 1} : ${edgeMode === 'peak' ? 'droit en pointe' : 'courbe arrondie'}"></div>`;
             })
@@ -468,37 +748,119 @@ export function renderBoardView(container, state, actions) {
           : '';
 
       // Compositing layers ("couches") stacked over the base image. Array
-      // order = stacking order (bottom → top). Each layer reuses the base
-      // image model: object-position (50% + offset/2) + transform scale, so
-      // dragging/scaling in the atelier matches the exported page exactly.
-      // Transparent PNGs keep their alpha over the panel paper.
+      // order = stacking order (bottom → top). Each layer uses the same
+      // computeImageBoxPct rectangle model as Canvas export, and transparent
+      // PNGs preserve their alpha channel.
       const panelLayers = Array.isArray(p.imageLayers) ? p.imageLayers : [];
       const layersHtml = panelLayers
         .map((layer, layerIdx) => {
           const layerUrl = layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : '';
           if (!layerUrl) return '';
-          const layerObjPos = `${50 + (layer.offsetX || 0) / 2}% ${50 + (layer.offsetY || 0) / 2}%`;
           const isLayerSelected = selectedLayerId === layer.id;
-          return `<img class="board-panel-layer ${isLayerSelected ? 'is-selected' : ''}" data-panel-layer="${escapeHtml(p.id)}" data-layer-id="${escapeHtml(layer.id)}" src="${escapeHtml(layerUrl)}" alt="" draggable="false" style="object-fit:${layer.fit || 'contain'};object-position:${layerObjPos};transform:scale(${layer.zoom ?? 1});z-index:${10 + layerIdx};" />`;
+          const layerStyle = buildArtworkInlineStyle(
+            layerUrl,
+            surfW,
+            surfH,
+            {
+              fit: layer.fit === 'cover' ? 'cover' : 'contain',
+              zoom: layer.zoom ?? 1,
+              offsetX: layer.offsetX || 0,
+              offsetY: layer.offsetY || 0,
+            },
+            `z-index:${10 + layerIdx};`
+          );
+          return `<img class="board-panel-layer ${isLayerSelected ? 'is-selected' : ''}" data-panel-layer="${escapeHtml(p.id)}" data-layer-id="${escapeHtml(layer.id)}" src="${escapeHtml(layerUrl)}" alt="" draggable="false" style="${layerStyle}" />`;
         })
         .join('');
 
+      const activeLayer = isSelected && selectedLayerId
+        ? panelLayers.find((l) => l.id === selectedLayerId) || null
+        : null;
+      const activeTransformTarget =
+        boardMode === 'move' && isSelected
+          ? activeLayer
+            ? {
+                layerId: activeLayer.id,
+                url: activeLayer.mediaPath ? resolveMediaUrl(activeLayer.mediaPath) : '',
+                model: {
+                  fit: activeLayer.fit === 'cover' ? 'cover' : 'contain',
+                  zoom: activeLayer.zoom ?? 1,
+                  offsetX: activeLayer.offsetX || 0,
+                  offsetY: activeLayer.offsetY || 0,
+                },
+                label:
+                  activeLayer.mediaTitle ||
+                  (activeLayer.mediaPath || '').split('/').pop() ||
+                  'Couche',
+              }
+            : p.mediaId && imgUrl && (!p.mediaAnchor || p.mediaAnchor === 'free')
+            ? {
+                layerId: '',
+                url: imgUrl,
+                model: baseModel,
+                label: 'Fond',
+              }
+            : null
+          : null;
+
+      let transformBoxHtml = '';
+      let transformControlsHtml = '';
+      if (activeTransformTarget && activeTransformTarget.url) {
+        const tDims = mediaDimsCache.get(activeTransformTarget.url);
+        const controls = tDims
+          ? computeTransformBoxControls(p, contentW, contentH, tDims, activeTransformTarget.model)
+          : null;
+        const boxStyle = controls
+          ? `left:${controls.surfPct.leftPct.toFixed(3)}%;top:${controls.surfPct.topPct.toFixed(3)}%;width:${controls.surfPct.widthPct.toFixed(3)}%;height:${controls.surfPct.heightPct.toFixed(3)}%;`
+          : '';
+        const hiddenAttr = controls ? '' : 'hidden';
+        const zoomDisplay = clampArtworkZoom(activeTransformTarget.model.zoom);
+        transformBoxHtml = `
+          <div
+            class="layer-transform-box"
+            data-layer-transform-box="${escapeHtml(p.id)}"
+            data-target-layer="${escapeHtml(activeTransformTarget.layerId)}"
+            style="${boxStyle}"
+            ${hiddenAttr}
+          ></div>
+        `;
+        const hStyle = (c) =>
+          controls
+            ? `style="left:${controls.handles[c].x.toFixed(1)}px;top:${controls.handles[c].y.toFixed(1)}px;"${controls.handles[c].visible ? '' : ' hidden'}`
+            : 'hidden';
+        const lStyle = controls
+          ? `style="left:${controls.labelPos.left.toFixed(1)}px;top:${controls.labelPos.top.toFixed(1)}px;"`
+          : '';
+        transformControlsHtml = `
+          <div
+            class="layer-transform-controls"
+            data-layer-transform-controls="${escapeHtml(p.id)}"
+            ${hiddenAttr}
+          >
+            <span class="layer-transform-label" ${lStyle}>${escapeHtml(activeTransformTarget.label)} · ${zoomDisplay}×</span>
+            <div class="layer-scale-handle is-nw" data-scale-corner="nw" data-scale-panel="${escapeHtml(p.id)}" data-scale-layer="${escapeHtml(activeTransformTarget.layerId)}" ${hStyle('nw')} title="Glisser pour réduire ou agrandir" aria-label="Redimensionner image haut gauche"></div>
+            <div class="layer-scale-handle is-ne" data-scale-corner="ne" data-scale-panel="${escapeHtml(p.id)}" data-scale-layer="${escapeHtml(activeTransformTarget.layerId)}" ${hStyle('ne')} title="Glisser pour réduire ou agrandir" aria-label="Redimensionner image haut droit"></div>
+            <div class="layer-scale-handle is-se" data-scale-corner="se" data-scale-panel="${escapeHtml(p.id)}" data-scale-layer="${escapeHtml(activeTransformTarget.layerId)}" ${hStyle('se')} title="Glisser pour réduire ou agrandir" aria-label="Redimensionner image bas droit"></div>
+            <div class="layer-scale-handle is-sw" data-scale-corner="sw" data-scale-panel="${escapeHtml(p.id)}" data-scale-layer="${escapeHtml(activeTransformTarget.layerId)}" ${hStyle('sw')} title="Glisser pour réduire ou agrandir" aria-label="Redimensionner image bas gauche"></div>
+          </div>
+        `;
+      }
+
+      const vbAttr = `viewBox="0 0 ${panelPxW.toFixed(2)} ${panelPxH.toFixed(2)}" preserveAspectRatio="none"`;
       return `
         <div
           class="${classes}"
           data-panel-id="${escapeHtml(p.id)}"
           style="left:${p.x}%;top:${p.y}%;width:${p.w}%;height:${p.h}%;${nonDefault ? 'pointer-events:none;' : ''}${shapeOverflow.left > 0 || shapeOverflow.top > 0 || shapeOverflow.right > 0 || shapeOverflow.bottom > 0 ? 'z-index:5;' : ''}${isSelected ? 'z-index:6;' : ''}"
         >
-          ${
-            nonDefault
-              ? `<svg class="board-panel-fill-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                   <path data-fill-path="${escapeHtml(p.id)}" d="${path100}" fill="#faf8f2" />
-                 </svg>`
-              : ''
-          }
+          <svg class="board-panel-fill-svg" ${vbAttr} aria-hidden="true" ${nonDefault ? '' : 'hidden'}>
+            <path data-fill-path="${escapeHtml(p.id)}" d="${pathPx}" fill="#faf8f2" />
+          </svg>
           <div
             class="board-panel-surface"
             data-panel-surface="${escapeHtml(p.id)}"
+            data-border-px="${borderPx.toFixed(2)}"
+            data-border-radius="${Number(p.borderRadius || 2)}"
             style="${surfaceStyle}pointer-events:auto;"
             tabindex="0"
             role="button"
@@ -510,7 +872,7 @@ export function renderBoardView(container, state, actions) {
             >${p.sortOrder}</span>
             ${
               imgUrl
-                ? `<img class="board-panel-media" src="${escapeHtml(imgUrl)}" alt="Case ${p.sortOrder}" style="${imgStyle}" />`
+                ? `<img class="board-panel-media" data-panel-base-img="${escapeHtml(p.id)}" src="${escapeHtml(imgUrl)}" alt="Case ${p.sortOrder}" style="${imgStyle}" />`
                 : panelLayers.length > 0
                 ? ''
                 : `<div class="board-panel-empty" style="${emptyAlignStyle}">
@@ -520,9 +882,10 @@ export function renderBoardView(container, state, actions) {
             }
             ${layersHtml}
             ${anchorLabel}
+            ${transformBoxHtml}
           </div>
-          <svg class="board-panel-outline-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" ${nonDefault ? '' : 'hidden'}>
-            <path data-outline-path="${escapeHtml(p.id)}" d="${path100}" fill="none" stroke="#18181b" stroke-width="${borderPx}" vector-effect="non-scaling-stroke" stroke-linejoin="round" />
+          <svg class="board-panel-outline-svg" ${vbAttr} aria-hidden="true" ${nonDefault ? '' : 'hidden'}>
+            <path data-outline-path="${escapeHtml(p.id)}" d="${pathPx}" fill="none" stroke="#18181b" stroke-width="${borderPx.toFixed(2)}" stroke-linejoin="round" />
           </svg>
           ${
             isSelected
@@ -556,6 +919,7 @@ export function renderBoardView(container, state, actions) {
               `
               : ''
           }
+          ${transformControlsHtml}
         </div>
       `;
     })
@@ -737,7 +1101,7 @@ export function renderBoardView(container, state, actions) {
               ${
                 rightTab === 'chat'
                   ? renderChatDockHtml(ws, pagePanels, selectedPanel, state)
-                  : `<div class="dock-scroll">${renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels)}</div>`
+                  : `<div class="dock-scroll">${renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels, selectedLayerId, boardMode)}</div>`
               }
             </aside>
           `
@@ -891,7 +1255,7 @@ function makeLayerId(index = 0) {
  * (reduce AND enlarge), fit, stacking order and removal. The selected layer
  * can also be dragged directly on the board in Déplacer mode.
  */
-function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId) {
+function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode) {
   const layers = Array.isArray(selectedPanel.imageLayers) ? selectedPanel.imageLayers : [];
   const selectedLayer = layers.find((l) => l.id === selectedLayerId) || null;
   const assetOptions = ws.mediaAssets
@@ -900,6 +1264,17 @@ function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId) {
         `<option value="${escapeHtml(m.id)}">${escapeHtml(m.title || m.relativePath.split('/').pop())}</option>`
     )
     .join('');
+
+  const baseAsset = selectedPanel.mediaId
+    ? ws.mediaAssets.find((m) => m.id === selectedPanel.mediaId) || null
+    : null;
+  const baseRowHtml = selectedPanel.mediaId
+    ? `<div class="layer-row is-base-row ${!selectedLayerId ? 'is-selected' : ''}" data-select-base-artwork role="button" tabindex="0" title="Cliquer pour sélectionner l'image de fond">
+        <span class="layer-row-order">F</span>
+        <span class="layer-row-title">Fond · ${escapeHtml(baseAsset?.title || (selectedPanel.mediaPath || '').split('/').pop() || 'Image')}</span>
+        <span class="layer-row-zoom tabular">${selectedPanel.imageZoom ?? 1}×</span>
+      </div>`
+    : '';
 
   const rowsHtml = layers
     .map((layer, idx) => {
@@ -913,37 +1288,52 @@ function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId) {
     })
     .join('');
 
+  const layerZoom = selectedLayer ? Number(selectedLayer.zoom ?? 1) : 1;
   const editorHtml = selectedLayer
     ? `
       <div class="layer-editor">
-        <div class="grid-2">
-          <div class="field">
-            <label for="pnl-layer-zoom">Échelle couche (<span class="tabular">${selectedLayer.zoom ?? 1}×</span>)</label>
-            <input id="pnl-layer-zoom" type="range" min="${LAYER_ZOOM_MIN}" max="${LAYER_ZOOM_MAX}" step="0.05" value="${selectedLayer.zoom ?? 1}" />
+        <div class="field">
+          <label for="pnl-layer-zoom">Échelle couche (<span id="pnl-layer-zoom-value" class="tabular">${layerZoom}×</span>)</label>
+          <div class="zoom-control-row">
+            <input id="pnl-layer-zoom" type="range" min="${LAYER_ZOOM_MIN}" max="${LAYER_ZOOM_MAX}" step="0.05" value="${layerZoom}" />
+            <input id="pnl-layer-zoom-num" class="input tabular zoom-num-input" type="number" min="${LAYER_ZOOM_MIN}" max="${LAYER_ZOOM_MAX}" step="0.05" value="${layerZoom}" aria-label="Échelle numérique de la couche" />
           </div>
-          <div class="field">
-            <label for="pnl-layer-fit">Ajustement</label>
-            <select id="pnl-layer-fit" class="select">
-              <option value="contain" ${selectedLayer.fit !== 'cover' ? 'selected' : ''}>Entier (Contain)</option>
-              <option value="cover" ${selectedLayer.fit === 'cover' ? 'selected' : ''}>Remplir (Cover)</option>
-            </select>
+          <div class="zoom-step-row">
+            <button type="button" class="btn btn-sm zoom-step-btn" data-layer-zoom-step="-0.15" title="Réduire la couche">−</button>
+            <button type="button" class="btn btn-sm zoom-step-btn" data-layer-zoom-reset title="Réinitialiser à 1×">1×</button>
+            <button type="button" class="btn btn-sm zoom-step-btn" data-layer-zoom-step="0.15" title="Agrandir la couche">+</button>
+            <button type="button" class="btn btn-sm zoom-step-btn" id="btn-layer-recenter" style="margin-left:auto;" title="Recentrer la couche dans la case">Centrer</button>
           </div>
+        </div>
+        <div class="field">
+          <label for="pnl-layer-fit">Ajustement</label>
+          <select id="pnl-layer-fit" class="select">
+            <option value="contain" ${selectedLayer.fit !== 'cover' ? 'selected' : ''}>Entier (Contain)</option>
+            <option value="cover" ${selectedLayer.fit === 'cover' ? 'selected' : ''}>Remplir (Cover)</option>
+          </select>
         </div>
         <div class="layer-editor-actions">
           <button type="button" class="btn btn-sm" data-layer-move="up" ${layers.length < 2 ? 'disabled' : ''} title="Passer au-dessus">Monter</button>
           <button type="button" class="btn btn-sm" data-layer-move="down" ${layers.length < 2 ? 'disabled' : ''} title="Passer en dessous">Descendre</button>
           <button type="button" class="btn btn-danger btn-sm" data-layer-delete style="margin-left:auto;">Retirer</button>
         </div>
-        <div class="meta-line">Déplacez la couche à la souris en mode Déplacer. PNG transparent pris en charge.</div>
+        <div class="meta-line">En mode Déplacer : glisser la couche, tirer ses coins pour réduire/agrandir ou molette. PNG transparent pris en charge.</div>
       </div>`
     : '';
 
   return `
     <div class="inspector-group">
-      <h4 style="margin:0;font-size:13px;">Couches composées (${layers.length})</h4>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+        <h4 style="margin:0;font-size:13px;">Composition & couches (${layers.length})</h4>
+        ${
+          boardMode !== 'move'
+            ? `<button type="button" class="btn btn-sm" id="btn-switch-move-mode" style="padding:2px 8px;min-height:24px;font-size:11px;" title="Activer le mode Déplacer sur la planche">Mode Déplacer</button>`
+            : ''
+        }
+      </div>
       ${
         layers.length === 0
-          ? '<div class="meta-line">Superposez des images sur la case (personnage PNG transparent, décor, objet…).</div>'
+          ? '<div class="meta-line">Composez plusieurs images par case (PNG transparent, personnage, décor, objet…).</div>'
           : ''
       }
       <div class="field">
@@ -960,11 +1350,12 @@ function renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId) {
       </div>
       ${editorHtml}
       ${rowsHtml}
+      ${baseRowHtml}
     </div>
   `;
 }
 
-function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels) {
+function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels, selectedLayerId = null, boardMode = 'resize') {
   if (selectedPanel) {
     const comfyDims = computePanelComfyDimensions(selectedPanel, activePage, 1024);
     const panelVerts = parsePolygonVertices(selectedPanel.clipPolygon);
@@ -1049,7 +1440,7 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
       </div>
 
       <div class="inspector-group">
-        <h4 style="margin:0;font-size:13px;">Image et position</h4>
+        <h4 style="margin:0;font-size:13px;">Image de fond et position</h4>
         <div class="field">
           <label for="pnl-media-select">Depuis la bibliothèque</label>
           <select id="pnl-media-select" class="select">
@@ -1066,25 +1457,32 @@ function renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, page
           </select>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
-          <label class="btn btn-sm" for="pnl-upload-file" style="margin:0;flex:1;">Importer dans la case</label>
+          <label class="btn btn-sm" for="pnl-upload-file" style="margin:0;flex:1;">Importer comme fond</label>
           <input id="pnl-upload-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
         </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="pnl-fit">Ajustement</label>
-            <select id="pnl-fit" class="select">
-              <option value="cover" ${selectedPanel.imageFit === 'cover' ? 'selected' : ''}>Remplir (Cover)</option>
-              <option value="contain" ${selectedPanel.imageFit === 'contain' ? 'selected' : ''}>Entier (Contain)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="pnl-zoom">Échelle (<span class="tabular">${selectedPanel.imageZoom}×</span>)</label>
+        <div class="field">
+          <label for="pnl-fit">Ajustement</label>
+          <select id="pnl-fit" class="select">
+            <option value="cover" ${selectedPanel.imageFit === 'cover' ? 'selected' : ''}>Remplir (Cover)</option>
+            <option value="contain" ${selectedPanel.imageFit === 'contain' ? 'selected' : ''}>Entier (Contain)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="pnl-zoom">Échelle (<span id="pnl-zoom-value" class="tabular">${selectedPanel.imageZoom}×</span>)</label>
+          <div class="zoom-control-row">
             <input id="pnl-zoom" type="range" min="${LAYER_ZOOM_MIN}" max="${LAYER_ZOOM_MAX}" step="0.05" value="${selectedPanel.imageZoom}" />
+            <input id="pnl-zoom-num" class="input tabular zoom-num-input" type="number" min="${LAYER_ZOOM_MIN}" max="${LAYER_ZOOM_MAX}" step="0.05" value="${selectedPanel.imageZoom}" aria-label="Échelle numérique du fond" />
+          </div>
+          <div class="zoom-step-row">
+            <button type="button" class="btn btn-sm zoom-step-btn" data-base-zoom-step="-0.15" title="Réduire">−</button>
+            <button type="button" class="btn btn-sm zoom-step-btn" data-base-zoom-reset title="Réinitialiser à 1×">1×</button>
+            <button type="button" class="btn btn-sm zoom-step-btn" data-base-zoom-step="0.15" title="Agrandir">+</button>
+            <button type="button" class="btn btn-sm zoom-step-btn" id="btn-pnl-recenter" style="margin-left:auto;" title="Recentrer l'image dans la case">Centrer</button>
           </div>
         </div>
       </div>
 
-      ${renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId)}
+      ${renderLayerInspectorHtml(selectedPanel, ws, selectedLayerId, boardMode)}
 
       <div class="inspector-group">
         <button type="button" class="btn btn-danger btn-sm" id="btn-delete-panel">Supprimer cette case</button>
@@ -1243,75 +1641,93 @@ function updateLiveShapeInDom(
   vertices,
   edgeCurves,
   cornerRadii = panel.cornerRadii,
-  edgeModes = null
+  edgeModes = null,
+  contentW = 450,
+  contentH = 650
 ) {
   const clipPathEl = container.querySelector(`#clip-path-${panel.id}`);
   const outlinePathEl = container.querySelector(`[data-outline-path="${panel.id}"]`);
   const fillPathEl = container.querySelector(`[data-fill-path="${panel.id}"]`);
   const outlineSvgEl = outlinePathEl?.closest('.board-panel-outline-svg');
+  const fillSvgEl = fillPathEl?.closest('.board-panel-fill-svg');
   const surfaceEl = container.querySelector(`[data-panel-surface="${panel.id}"]`);
   if (!surfaceEl) return;
+  const panelEl = surfaceEl.closest('[data-panel-id]');
 
-  const radii = parseCornerRadii(cornerRadii);
-  let path01;
-  let path100;
-  let activeVerts;
-  let activeCurves;
-  if (panel.clipPolygon) {
-    const verts = vertices || parsePolygonVertices(panel.clipPolygon);
-    const curves = edgeCurves || parseEdgeCurves(panel.edgeCurves, verts.length);
-    const modes = parseEdgeModes(edgeModes ?? panel.edgeModes, verts.length);
-    const vertRadii = parseVertexRadii(radii, verts.length);
-    activeVerts = verts;
-    activeCurves = curves;
-    path01 = buildPanelSvgPathData(verts, curves, 1, 1, modes, vertRadii);
-    path100 = buildPanelSvgPathData(verts, curves, 100, 100, modes, vertRadii);
-  } else {
-    // Rounded corners and curved/peaked edges render together: an edge
-    // excroissance works on a rounded panel too, and corner drags keep the
-    // panel's own edge curves visible.
-    const rect = [
-      [0, 0],
-      [100, 0],
-      [100, 100],
-      [0, 100],
-    ];
-    activeVerts = rect;
-    activeCurves = edgeCurves || parseEdgeCurves(panel.edgeCurves, 4);
-    const modes = parseEdgeModes(edgeModes ?? panel.edgeModes, 4);
-    path01 = buildRectShapePathData(radii, activeCurves, modes, 1, 1);
-    path100 = buildRectShapePathData(radii, activeCurves, modes, 100, 100);
+  const panelPxW = Math.max(1, ((panel.w || 1) / 100) * contentW);
+  const panelPxH = Math.max(1, ((panel.h || 1) / 100) * contentH);
+  const activeVerts = panel.clipPolygon
+    ? vertices || parsePolygonVertices(panel.clipPolygon)
+    : [
+        [0, 0],
+        [100, 0],
+        [100, 100],
+        [0, 100],
+      ];
+  const radii = panel.clipPolygon
+    ? parseVertexRadii(cornerRadii, activeVerts.length)
+    : parseCornerRadii(cornerRadii);
+  const activeCurves = edgeCurves || parseEdgeCurves(panel.edgeCurves, activeVerts.length);
+  const activeModes = parseEdgeModes(edgeModes ?? panel.edgeModes, activeVerts.length);
+  const synthetic = {
+    ...panel,
+    clipPolygon: panel.clipPolygon ? formatPolygonVertices(activeVerts) : null,
+    edgeCurves: JSON.stringify(activeCurves),
+    edgeModes: formatEdgeModes(activeModes, activeVerts.length),
+    cornerRadii: panel.clipPolygon ? formatVertexRadii(radii) : formatCornerRadii(radii),
+  };
+
+  if (!hasNonDefaultShape(synthetic)) {
+    if (fillSvgEl) fillSvgEl.setAttribute('hidden', '');
+    if (outlineSvgEl) outlineSvgEl.setAttribute('hidden', '');
+    if (clipPathEl) clipPathEl.removeAttribute('transform');
+    const borderPx = surfaceEl.dataset.borderPx || '2';
+    const borderRad = surfaceEl.dataset.borderRadius || '2';
+    surfaceEl.style.clipPath = '';
+    surfaceEl.style.border = `${borderPx}px solid #18181b`;
+    surfaceEl.style.borderRadius = `${borderRad}px`;
+    surfaceEl.style.left = '';
+    surfaceEl.style.top = '';
+    surfaceEl.style.width = '';
+    surfaceEl.style.height = '';
+    surfaceEl.style.right = '';
+    surfaceEl.style.bottom = '';
+    if (panelEl) panelEl.style.pointerEvents = '';
+    resyncSurfaceArtworks(surfaceEl, synthetic, panelPxW, panelPxH);
+    return;
   }
 
-  if (clipPathEl) clipPathEl.setAttribute('d', path01);
-  if (fillPathEl) fillPathEl.setAttribute('d', path100);
-  if (outlinePathEl) outlinePathEl.setAttribute('d', path100);
-  if (outlineSvgEl) outlineSvgEl.removeAttribute('hidden');
+  let pathPx;
+  if (synthetic.clipPolygon) {
+    const vertRadii = parseVertexRadii(radii, activeVerts.length);
+    pathPx = buildPanelSvgPathData(activeVerts, activeCurves, panelPxW, panelPxH, activeModes, vertRadii);
+  } else {
+    pathPx = buildRectShapePathData(radii, activeCurves, activeModes, panelPxW, panelPxH);
+  }
+
+  const vb = `0 0 ${panelPxW.toFixed(2)} ${panelPxH.toFixed(2)}`;
+  if (fillSvgEl) {
+    fillSvgEl.setAttribute('viewBox', vb);
+    fillSvgEl.removeAttribute('hidden');
+  }
+  if (outlineSvgEl) {
+    outlineSvgEl.setAttribute('viewBox', vb);
+    outlineSvgEl.removeAttribute('hidden');
+  }
+  if (clipPathEl) clipPathEl.setAttribute('d', pathPx);
+  if (fillPathEl) fillPathEl.setAttribute('d', pathPx);
+  if (outlinePathEl) outlinePathEl.setAttribute('d', pathPx);
   surfaceEl.style.border = 'none';
   surfaceEl.style.borderRadius = '0';
   surfaceEl.style.clipPath = `url(#clip-${panel.id})`;
+  if (panelEl) panelEl.style.pointerEvents = 'none';
 
-  // Keep the surface (image) extended over outward bulges while dragging.
-  const synthetic = {
-    ...panel,
-    clipPolygon: panel.clipPolygon ? formatPolygonVertices(activeVerts || parsePolygonVertices(panel.clipPolygon)) : panel.clipPolygon,
-    edgeCurves: JSON.stringify(activeCurves || parseEdgeCurves(panel.edgeCurves, 4)),
-    cornerRadii: formatCornerRadii(radii),
-    edgeModes: edgeModes ?? panel.edgeModes,
-  };
-  const ov = computePanelShapeOverflow(synthetic);
+  // Keep the surface (image) extended over outward bulges while dragging,
+  // preserving overflow:hidden so artworks crop cleanly to the panel shape.
+  const ov = computePanelShapeOverflow(synthetic, panelPxW, panelPxH);
   const hasOverflow = ov.left > 0 || ov.top > 0 || ov.right > 0 || ov.bottom > 0;
   if (clipPathEl) {
-    if (hasOverflow) {
-      const rangeX = ov.maxX - ov.minX;
-      const rangeY = ov.maxY - ov.minY;
-      clipPathEl.setAttribute(
-        'transform',
-        `translate(${(ov.left / rangeX).toFixed(4)} ${(ov.top / rangeY).toFixed(4)}) scale(${(100 / rangeX).toFixed(4)} ${(100 / rangeY).toFixed(4)})`
-      );
-    } else {
-      clipPathEl.removeAttribute('transform');
-    }
+    clipPathEl.setAttribute('transform', buildClipPathTransform(ov, panelPxW, panelPxH));
   }
   surfaceEl.style.left = hasOverflow ? `${-ov.left}%` : '';
   surfaceEl.style.top = hasOverflow ? `${-ov.top}%` : '';
@@ -1319,6 +1735,9 @@ function updateLiveShapeInDom(
   surfaceEl.style.height = hasOverflow ? `${100 + ov.top + ov.bottom}%` : '';
   surfaceEl.style.right = hasOverflow ? 'auto' : '';
   surfaceEl.style.bottom = hasOverflow ? 'auto' : '';
+  const surfW = panelPxW * (1 + (ov.left + ov.right) / 100);
+  const surfH = panelPxH * (1 + (ov.top + ov.bottom) / 100);
+  resyncSurfaceArtworks(surfaceEl, synthetic, surfW, surfH);
 }
 
 function mergePanelUpdates(...lists) {
@@ -1361,7 +1780,11 @@ function patchPanelsLocally(pagePanels, updates) {
 // case convertie reprend la forme du profil à la nouvelle position relative,
 // et une conversion dont la source ne fait plus face repasse en rectangle
 // simple (computeOrphanedConversionRestores).
-function computeMoveShapeRefresh(panels, movedPanelId, { fixedGap, gapPct }) {
+function computeMoveShapeRefresh(
+  panels,
+  movedPanelId,
+  { fixedGap, gapPct, pageWidth = 100, pageHeight = 100 }
+) {
   if (!fixedGap) return [];
   if (!panels.some((p) => p.id === movedPanelId)) return [];
   const sources = [movedPanelId];
@@ -1386,6 +1809,8 @@ function computeMoveShapeRefresh(panels, movedPanelId, { fixedGap, gapPct }) {
         gapPct,
         edgeModes: modes,
         prevCurves: curves,
+        pageWidth,
+        pageHeight,
       })
     );
   }
@@ -1397,47 +1822,30 @@ function computeMoveShapeRefresh(panels, movedPanelId, { fixedGap, gapPct }) {
   return mergePanelUpdates(shapeSibs, orphans);
 }
 
-function applyLiveSiblingUpdate(container, pagePanels, update) {
+function applyLiveSiblingUpdate(container, pagePanels, update, contentW, contentH) {
   const panelEl = container.querySelector(`[data-panel-id="${update.id}"]`);
   const panel = pagePanels.find((p) => p.id === update.id);
   if (!panelEl || !panel) return;
   const patch = update.patch || {};
-  // A conversion patch (rect -> box-derived polygon) must switch the live
-  // preview to the polygon branch immediately.
-  const effective =
-    patch.clipPolygon !== undefined ? { ...panel, clipPolygon: patch.clipPolygon } : panel;
+  const effective = { ...panel, ...patch };
   if (
     patch.x !== undefined ||
     patch.y !== undefined ||
     patch.w !== undefined ||
     patch.h !== undefined
   ) {
-    panelEl.style.left = `${patch.x ?? panel.x}%`;
-    panelEl.style.top = `${patch.y ?? panel.y}%`;
-    panelEl.style.width = `${patch.w ?? panel.w}%`;
-    panelEl.style.height = `${patch.h ?? panel.h}%`;
+    panelEl.style.left = `${effective.x}%`;
+    panelEl.style.top = `${effective.y}%`;
+    panelEl.style.width = `${effective.w}%`;
+    panelEl.style.height = `${effective.h}%`;
   }
-  const verts =
-    patch.clipPolygon !== undefined
-      ? parsePolygonVertices(patch.clipPolygon)
-      : parsePolygonVertices(panel.clipPolygon);
-  const curves =
-    patch.edgeCurves !== undefined
-      ? parseEdgeCurves(patch.edgeCurves, verts.length)
-      : parseEdgeCurves(panel.edgeCurves, verts.length);
-  const radii =
-    patch.cornerRadii !== undefined
-      ? panel.clipPolygon || patch.clipPolygon
-        ? parseVertexRadii(patch.cornerRadii, verts.length)
-        : parseCornerRadii(patch.cornerRadii)
-      : panel.clipPolygon
-        ? parseVertexRadii(panel.cornerRadii, verts.length)
-        : parseCornerRadii(panel.cornerRadii);
-  const modes =
-    patch.edgeModes !== undefined
-      ? parseEdgeModes(patch.edgeModes, verts.length)
-      : parseEdgeModes(panel.edgeModes, verts.length);
-  updateLiveShapeInDom(container, effective, verts, curves, radii, modes);
+  const verts = parsePolygonVertices(effective.clipPolygon);
+  const curves = parseEdgeCurves(effective.edgeCurves, verts.length);
+  const radii = effective.clipPolygon
+    ? parseVertexRadii(effective.cornerRadii, verts.length)
+    : parseCornerRadii(effective.cornerRadii);
+  const modes = parseEdgeModes(effective.edgeModes, verts.length);
+  updateLiveShapeInDom(container, effective, verts, curves, radii, modes, contentW, contentH);
 }
 
 function bindBoardEvents(
@@ -1587,12 +1995,85 @@ function bindBoardEvents(
     }
   };
 
+  const syncInspectorZoomFields = (isLayer, nextZoom) => {
+    if (isLayer) {
+      const range = container.querySelector('#pnl-layer-zoom');
+      const num = container.querySelector('#pnl-layer-zoom-num');
+      const lbl = container.querySelector('#pnl-layer-zoom-value');
+      const rowZoom = container.querySelector('.layer-row.is-selected:not(.is-base-row) .layer-row-zoom');
+      if (range) range.value = String(nextZoom);
+      if (num) num.value = String(nextZoom);
+      if (lbl) lbl.textContent = `${nextZoom}×`;
+      if (rowZoom) rowZoom.textContent = `${nextZoom}×`;
+    } else {
+      const range = container.querySelector('#pnl-zoom');
+      const num = container.querySelector('#pnl-zoom-num');
+      const lbl = container.querySelector('#pnl-zoom-value');
+      const rowZoom = container.querySelector('.layer-row.is-base-row .layer-row-zoom');
+      if (range) range.value = String(nextZoom);
+      if (num) num.value = String(nextZoom);
+      if (lbl) lbl.textContent = `${nextZoom}×`;
+      if (rowZoom) rowZoom.textContent = `${nextZoom}×`;
+    }
+  };
+
+  // Populate natural image dimensions cache on load and keep DOM boxes synced
+  // with Canvas compositor geometry even before the user edits zoom/offset.
+  const syncImgElement = (imgEl) => {
+    const surface = imgEl.closest('[data-panel-surface]');
+    const panelId = surface?.dataset.panelSurface;
+    const panel = pagePanels.find((p) => p.id === panelId);
+    if (!panel) return;
+    const panelEl = surface.closest('[data-panel-id]');
+    const { surfW, surfH } = getPanelSurfaceDims(panel, contentW, contentH);
+    const layerId = imgEl.dataset.layerId;
+    if (layerId) {
+      const layer = (panel.imageLayers || []).find((l) => l.id === layerId);
+      if (!layer) return;
+      const url = layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : '';
+      const model = {
+        fit: layer.fit === 'cover' ? 'cover' : 'contain',
+        zoom: layer.zoom ?? 1,
+        offsetX: layer.offsetX || 0,
+        offsetY: layer.offsetY || 0,
+      };
+      applyArtworkBoxToEl(imgEl, url, surfW, surfH, model);
+      if (selectedPanel?.id === panelId && state.selectedLayerId === layerId) {
+        const label =
+          layer.mediaTitle || (layer.mediaPath || '').split('/').pop() || 'Couche';
+        syncTransformBoxDom(panelEl, panel, contentW, contentH, imgEl, url, model, label);
+      }
+    } else if (panel.mediaId) {
+      const url = panel.mediaPath ? resolveMediaUrl(panel.mediaPath) : '';
+      const model = {
+        fit: panel.imageFit === 'contain' ? 'contain' : 'cover',
+        zoom: panel.imageZoom ?? 1,
+        offsetX: panel.imageOffsetX || 0,
+        offsetY: panel.imageOffsetY || 0,
+      };
+      applyArtworkBoxToEl(imgEl, url, surfW, surfH, model);
+      if (
+        selectedPanel?.id === panelId &&
+        !state.selectedLayerId &&
+        (!panel.mediaAnchor || panel.mediaAnchor === 'free')
+      ) {
+        syncTransformBoxDom(panelEl, panel, contentW, contentH, imgEl, url, model, 'Fond');
+      }
+    }
+  };
+
+  container.querySelectorAll('.board-panel-media, .board-panel-layer').forEach((imgEl) => {
+    if (imgEl.complete && imgEl.naturalWidth > 0) {
+      syncImgElement(imgEl);
+    } else {
+      imgEl.addEventListener('load', () => syncImgElement(imgEl), { once: true });
+    }
+  });
+
   container.querySelectorAll('[data-media-card]').forEach((card) => {
     const mediaId = card.dataset.mediaCard;
     const asset = ws.mediaAssets.find((m) => m.id === mediaId);
-    // Suppr on a focused card (Tab navigation) deletes the asset. Enter is
-    // left alone: it activates the button, whose main action is to assign
-    // the media to a panel.
+    // Suppr on a focused card (Tab navigation) deletes the asset.
     card.addEventListener('keydown', (e) => {
       if (e.key !== 'Delete') return;
       e.preventDefault();
@@ -1603,9 +2084,22 @@ function bindBoardEvents(
       e.dataTransfer?.setData('application/x-ac-media', mediaId);
     });
     card.addEventListener('click', async () => {
-      const target = selectedPanel || pagePanels.find((p) => !p.mediaId) || pagePanels[0];
+      const target =
+        selectedPanel ||
+        pagePanels.find((p) => !p.mediaId && !(p.imageLayers || []).length) ||
+        pagePanels[0];
       if (!target) {
         showToast('Ajoutez d’abord une case sur la planche.');
+        return;
+      }
+      const hasArtwork =
+        Boolean(target.mediaId) ||
+        (Array.isArray(target.imageLayers) && target.imageLayers.length > 0);
+      if (hasArtwork) {
+        const layer = await addMediaLayerToPanel(target, mediaId);
+        if (layer) {
+          showToast(`Couche superposée sur la case ${target.sortOrder}.`, 'success');
+        }
         return;
       }
       try {
@@ -1622,27 +2116,12 @@ function bindBoardEvents(
       e.stopPropagation();
       openContextMenu(e.clientX, e.clientY, asset?.title || 'Média', [
         {
-          label: 'Éditer avec IA (Chat système)',
-          onSelect: () => actions.openChatWithMedia(mediaId, selectedPanel?.id || null),
-        },
-        {
-          label: 'Assigner à la case active',
-          onSelect: async () => {
-            const target = selectedPanel || pagePanels.find((p) => !p.mediaId) || pagePanels[0];
-            if (!target) {
-              showToast('Ajoutez d’abord une case sur la planche.');
-              return;
-            }
-            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, { mediaId });
-            actions.selectPanel(target.id, false);
-            await actions.refreshWorkspace(activePage?.id);
-            showToast(`Visuel posé sur la case ${target.sortOrder}.`, 'success');
-          },
-        },
-        {
           label: 'Superposer dans la case active (couche)',
           onSelect: async () => {
-            const target = selectedPanel || pagePanels.find((p) => !p.mediaId) || pagePanels[0];
+            const target =
+              selectedPanel ||
+              pagePanels.find((p) => !p.mediaId && !(p.imageLayers || []).length) ||
+              pagePanels[0];
             if (!target) {
               showToast('Ajoutez d’abord une case sur la planche.');
               return;
@@ -1653,6 +2132,24 @@ function bindBoardEvents(
             }
           },
         },
+        {
+          label: 'Définir comme image de fond',
+          onSelect: async () => {
+            const target = selectedPanel || pagePanels.find((p) => !p.mediaId) || pagePanels[0];
+            if (!target) {
+              showToast('Ajoutez d’abord une case sur la planche.');
+              return;
+            }
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, { mediaId });
+            actions.selectPanel(target.id, false);
+            await actions.refreshWorkspace(activePage?.id);
+            showToast(`Image de fond définie sur la case ${target.sortOrder}.`, 'success');
+          },
+        },
+        {
+          label: 'Éditer avec IA (Chat système)',
+          onSelect: () => actions.openChatWithMedia(mediaId, selectedPanel?.id || null),
+        },
         { separator: true },
         {
           label: 'Supprimer le média',
@@ -1660,6 +2157,25 @@ function bindBoardEvents(
           onSelect: () => deleteMediaAssetById(mediaId),
         },
       ]);
+    });
+  });
+
+  container.querySelectorAll('[data-stack-media]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const mediaId = btn.dataset.stackMedia;
+      const target =
+        selectedPanel ||
+        pagePanels.find((p) => !p.mediaId && !(p.imageLayers || []).length) ||
+        pagePanels[0];
+      if (!target) {
+        showToast('Ajoutez d’abord une case sur la planche.');
+        return;
+      }
+      const layer = await addMediaLayerToPanel(target, mediaId);
+      if (layer) {
+        showToast(`Couche superposée sur la case ${target.sortOrder}.`, 'success');
+      }
     });
   });
 
@@ -1711,8 +2227,8 @@ function bindBoardEvents(
       }
     });
 
-    // Wheel over a case scales what is under the cursor in Déplacer mode:
-    // the hovered layer, else the base image. Down reduces, up enlarges.
+    // Wheel over a case scales what is under the cursor in Déplacer mode
+    // (alpha-aware hit-test for PNG transparent layers). Down reduces, up enlarges.
     let wheelTimer = null;
     surface.addEventListener(
       'wheel',
@@ -1720,30 +2236,53 @@ function bindBoardEvents(
         if (boardMode !== 'move') return;
         const panel = pagePanels.find((p) => p.id === panelId);
         if (!panel) return;
-        const layerEl = e.target instanceof Element ? e.target.closest('[data-layer-id]') : null;
-        const layerId =
-          layerEl && layerEl.dataset.panelLayer === panelId ? layerEl.dataset.layerId : null;
-        const layer = layerId ? (panel.imageLayers || []).find((l) => l.id === layerId) : null;
-        const imgEl = layerEl || surface.querySelector('.board-panel-media');
-        if (!layer && !panel.mediaId) return;
+        const hit = pickPanelArtworkAtPoint(surface, e.clientX, e.clientY, panel);
+        if (!hit) return;
         e.preventDefault();
         const factor = Math.exp(-e.deltaY * 0.0015);
-        const clamp = (value) =>
-          Math.round(Math.min(LAYER_ZOOM_MAX, Math.max(LAYER_ZOOM_MIN, value)) * 100) / 100;
-        if (layer) {
-          const nextZoom = clamp(Number(layer.zoom ?? 1) * factor);
+        const { surfW, surfH } = getPanelSurfaceDims(panel, contentW, contentH);
+
+        if (hit.type === 'layer') {
+          const layer = hit.layer;
+          const nextZoom = clampArtworkZoom(Number(layer.zoom ?? 1) * factor);
           layer.zoom = nextZoom;
-          if (layerEl) layerEl.style.transform = `scale(${nextZoom})`;
-          actions.selectLayer(layerId, false);
+          const url = layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : '';
+          const model = {
+            fit: layer.fit === 'cover' ? 'cover' : 'contain',
+            zoom: nextZoom,
+            offsetX: layer.offsetX || 0,
+            offsetY: layer.offsetY || 0,
+          };
+          applyArtworkBoxToEl(hit.imgEl, url, surfW, surfH, model);
+          actions.selectPanel(panelId, false);
+          actions.selectLayer(layer.id, false);
+          if (selectedPanel?.id === panelId && state.selectedLayerId === layer.id) {
+            const label =
+              layer.mediaTitle || (layer.mediaPath || '').split('/').pop() || 'Couche';
+            syncTransformBoxDom(parentEl, panel, contentW, contentH, hit.imgEl, url, model, label);
+          }
+          syncInspectorZoomFields(true, nextZoom);
         } else {
-          const nextZoom = clamp(Number(panel.imageZoom ?? 1) * factor);
+          const nextZoom = clampArtworkZoom(Number(panel.imageZoom ?? 1) * factor);
           panel.imageZoom = nextZoom;
-          if (imgEl) imgEl.style.transform = `scale(${nextZoom})`;
+          const url = panel.mediaPath ? resolveMediaUrl(panel.mediaPath) : '';
+          const model = {
+            fit: panel.imageFit === 'contain' ? 'contain' : 'cover',
+            zoom: nextZoom,
+            offsetX: panel.imageOffsetX || 0,
+            offsetY: panel.imageOffsetY || 0,
+          };
+          applyArtworkBoxToEl(hit.imgEl, url, surfW, surfH, model);
+          actions.selectPanel(panelId, false);
+          if (selectedPanel?.id === panelId && !state.selectedLayerId) {
+            syncTransformBoxDom(parentEl, panel, contentW, contentH, hit.imgEl, url, model, 'Fond');
+          }
+          syncInspectorZoomFields(false, nextZoom);
         }
         clearTimeout(wheelTimer);
         wheelTimer = setTimeout(async () => {
           try {
-            if (layer) {
+            if (hit.type === 'layer') {
               await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
                 imageLayers: (panel.imageLayers || []).map((l) => ({ ...l })),
               });
@@ -1900,7 +2439,7 @@ function bindBoardEvents(
               panelId,
               [0, 0, 0, 0],
               radii,
-              { fixedGap, gapPct }
+              { fixedGap, gapPct, pageWidth: contentW, pageHeight: contentH }
             );
             await apiRequest(
               'PATCH',
@@ -2061,7 +2600,109 @@ function bindBoardEvents(
     }
   });
 
-  // Panel selection + drag (Move media in `move` mode, Move panel in `resize` mode)
+  // Corner scale handles for the active image/layer in Déplacer mode
+  container.querySelectorAll('[data-scale-corner]').forEach((handle) => {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      const panelId = handle.dataset.scalePanel;
+      const layerId = handle.dataset.scaleLayer || '';
+      const panel = pagePanels.find((p) => p.id === panelId);
+      const panelEl = container.querySelector(`[data-panel-id="${CSS.escape(panelId)}"]`);
+      const surface = panelEl?.querySelector(`[data-panel-surface="${CSS.escape(panelId)}"]`);
+      if (!panel || !panelEl || !surface) return;
+
+      const isLayer = Boolean(layerId);
+      const layer = isLayer ? (panel.imageLayers || []).find((l) => l.id === layerId) : null;
+      if (isLayer && !layer) return;
+      if (!isLayer && !panel.mediaId) return;
+
+      const targetImgEl = isLayer
+        ? surface.querySelector(`[data-layer-id="${CSS.escape(layerId)}"]`)
+        : surface.querySelector('.board-panel-media');
+      const url = isLayer
+        ? layer.mediaPath
+          ? resolveMediaUrl(layer.mediaPath)
+          : ''
+        : panel.mediaPath
+        ? resolveMediaUrl(panel.mediaPath)
+        : '';
+      const dims = getMediaDims(url, targetImgEl);
+      if (!dims) return;
+
+      const { surfW, surfH } = getPanelSurfaceDims(panel, contentW, contentH);
+      const surfRect = surface.getBoundingClientRect();
+      const origZoom = Number(isLayer ? layer.zoom ?? 1 : panel.imageZoom ?? 1);
+      const model = {
+        fit: isLayer
+          ? layer.fit === 'cover'
+            ? 'cover'
+            : 'contain'
+          : panel.imageFit === 'contain'
+          ? 'contain'
+          : 'cover',
+        zoom: origZoom,
+        offsetX: isLayer ? layer.offsetX || 0 : panel.imageOffsetX || 0,
+        offsetY: isLayer ? layer.offsetY || 0 : panel.imageOffsetY || 0,
+      };
+      const baseRect = computeImageBoxRect(surfRect.width, surfRect.height, dims.w, dims.h, model);
+      const centerX = surfRect.left + baseRect.centerX;
+      const centerY = surfRect.top + baseRect.centerY;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const labelText = isLayer
+        ? layer.mediaTitle || (layer.mediaPath || '').split('/').pop() || 'Couche'
+        : 'Fond';
+
+      let latestZoom = origZoom;
+      let changed = false;
+
+      const onMove = (me) => {
+        if (Math.hypot(me.clientX - startX, me.clientY - startY) > 1.5) changed = true;
+        latestZoom = computeCornerScaleZoom(
+          origZoom,
+          centerX,
+          centerY,
+          startX,
+          startY,
+          me.clientX,
+          me.clientY
+        );
+        const liveModel = { ...model, zoom: latestZoom };
+        applyArtworkBoxToEl(targetImgEl, url, surfW, surfH, liveModel);
+        syncTransformBoxDom(panelEl, panel, contentW, contentH, targetImgEl, url, liveModel, labelText);
+        syncInspectorZoomFields(isLayer, latestZoom);
+      };
+
+      const onUp = async () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (!changed) return;
+        try {
+          if (isLayer) {
+            const nextLayers = (panel.imageLayers || []).map((l) =>
+              l.id === layerId ? { ...l, zoom: latestZoom } : l
+            );
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+              imageLayers: nextLayers,
+            });
+          } else {
+            await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
+              imageZoom: latestZoom,
+            });
+          }
+          await actions.refreshWorkspace(activePage?.id);
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  });
+
+  // Panel selection + drag (Move media/layer in `move` mode, Move panel in `resize` mode)
   container.querySelectorAll('[data-panel-id]').forEach((el) => {
     const panelId = el.dataset.panelId;
     el.addEventListener('mousedown', (e) => {
@@ -2071,6 +2712,9 @@ function bindBoardEvents(
         e.target.dataset.vertexPanel ||
         e.target.dataset.curvePanel ||
         e.target.dataset.cornerPanel ||
+        e.target.dataset.scaleCorner ||
+        e.target.closest('.layer-transform-box') ||
+        e.target.closest('.layer-transform-controls') ||
         e.target.closest('.panel-floating-bar')
       ) {
         return;
@@ -2081,13 +2725,13 @@ function bindBoardEvents(
       const selectionChanged = selectedPanel?.id !== panelId;
 
       if (boardMode === 'move') {
-        // A compositing layer was grabbed: drag the layer (its own offsets),
-        // leaving the base image in place. Layers work even without a base image.
-        const layerEl = e.target instanceof Element ? e.target.closest('[data-layer-id]') : null;
-        if (layerEl && layerEl.dataset.panelLayer === panelId) {
-          const layerId = layerEl.dataset.layerId;
-          const layer = (panel.imageLayers || []).find((l) => l.id === layerId);
-          if (!layer) return;
+        const surface = el.querySelector(`[data-panel-surface="${CSS.escape(panelId)}"]`);
+        const hit = surface ? pickPanelArtworkAtPoint(surface, e.clientX, e.clientY, panel) : null;
+
+        if (hit && hit.type === 'layer') {
+          const layer = hit.layer;
+          const layerId = layer.id;
+          const layerChanged = state.selectedLayerId !== layerId;
           actions.selectPanel(panelId, false);
           actions.selectLayer(layerId, false);
 
@@ -2095,19 +2739,36 @@ function bindBoardEvents(
           const startY = e.clientY;
           const origLayerOffX = layer.offsetX || 0;
           const origLayerOffY = layer.offsetY || 0;
+          const { surfW, surfH } = getPanelSurfaceDims(panel, contentW, contentH);
+          const surfRect = surface.getBoundingClientRect();
+          const url = layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : '';
+          const label = layer.mediaTitle || (layer.mediaPath || '').split('/').pop() || 'Couche';
           let latestLayerOffX = origLayerOffX;
           let latestLayerOffY = origLayerOffY;
           let layerMoved = false;
 
           const onLayerMove = (me) => {
-            const panelPxW = Math.max(24, (panel.w / 100) * contentW);
-            const panelPxH = Math.max(24, (panel.h / 100) * contentH);
-            const dxPct = ((me.clientX - startX) / panelPxW) * 140;
-            const dyPct = ((me.clientY - startY) / panelPxH) * 140;
-            if (Math.abs(me.clientX - startX) > 3 || Math.abs(me.clientY - startY) > 3) layerMoved = true;
-            latestLayerOffX = Math.max(-260, Math.min(260, Math.round((origLayerOffX - dxPct) * 10) / 10));
-            latestLayerOffY = Math.max(-260, Math.min(260, Math.round((origLayerOffY - dyPct) * 10) / 10));
-            layerEl.style.objectPosition = `${50 + latestLayerOffX / 2}% ${50 + latestLayerOffY / 2}%`;
+            if (Math.abs(me.clientX - startX) > 3 || Math.abs(me.clientY - startY) > 3) {
+              layerMoved = true;
+            }
+            const nextOff = computeDragOffsetPct(
+              origLayerOffX,
+              origLayerOffY,
+              me.clientX - startX,
+              me.clientY - startY,
+              surfRect.width,
+              surfRect.height
+            );
+            latestLayerOffX = nextOff.offsetX;
+            latestLayerOffY = nextOff.offsetY;
+            const liveModel = {
+              fit: layer.fit === 'cover' ? 'cover' : 'contain',
+              zoom: layer.zoom ?? 1,
+              offsetX: latestLayerOffX,
+              offsetY: latestLayerOffY,
+            };
+            applyArtworkBoxToEl(hit.imgEl, url, surfW, surfH, liveModel);
+            syncTransformBoxDom(el, panel, contentW, contentH, hit.imgEl, url, liveModel, label);
           };
 
           const onLayerUp = async () => {
@@ -2115,7 +2776,9 @@ function bindBoardEvents(
             window.removeEventListener('mouseup', onLayerUp);
             if (layerMoved) {
               const nextLayers = (panel.imageLayers || []).map((l) =>
-                l.id === layerId ? { ...l, offsetX: latestLayerOffX, offsetY: latestLayerOffY } : l
+                l.id === layerId
+                  ? { ...l, offsetX: latestLayerOffX, offsetY: latestLayerOffY }
+                  : l
               );
               try {
                 await apiRequest('PATCH', `/api/panels/${encodeURIComponent(panelId)}`, {
@@ -2125,7 +2788,7 @@ function bindBoardEvents(
               } catch (err) {
                 showToast(err.message, 'error');
               }
-            } else {
+            } else if (selectionChanged || layerChanged) {
               actions.selectLayer(layerId);
             }
           };
@@ -2138,11 +2801,12 @@ function bindBoardEvents(
         if (!panel.mediaId) {
           const startX = e.clientX;
           const startY = e.clientY;
+          const hadLayerSelection = Boolean(state.selectedLayerId);
           const onUp = (ue) => {
             window.removeEventListener('mouseup', onUp);
             if (Math.hypot(ue.clientX - startX, ue.clientY - startY) > 5) {
               showToast('Aucun média assigné à cette case.');
-            } else if (selectionChanged) {
+            } else if (selectionChanged || hadLayerSelection) {
               actions.selectPanel(panelId);
             }
           };
@@ -2153,11 +2817,12 @@ function bindBoardEvents(
         if (panel.mediaAnchor && panel.mediaAnchor !== 'free') {
           const startX = e.clientX;
           const startY = e.clientY;
+          const hadLayerSelection = Boolean(state.selectedLayerId);
           const onUp = (ue) => {
             window.removeEventListener('mouseup', onUp);
             if (Math.hypot(ue.clientX - startX, ue.clientY - startY) > 5) {
               showToast('Position du média fixée (clic droit pour libérer).');
-            } else if (selectionChanged) {
+            } else if (selectionChanged || hadLayerSelection) {
               actions.selectPanel(panelId);
             }
           };
@@ -2169,23 +2834,36 @@ function bindBoardEvents(
         const startY = e.clientY;
         const origOffX = panel.imageOffsetX || 0;
         const origOffY = panel.imageOffsetY || 0;
-        const imgEl = el.querySelector('.board-panel-media');
+        const imgEl = surface?.querySelector('.board-panel-media');
+        const { surfW, surfH } = getPanelSurfaceDims(panel, contentW, contentH);
+        const surfRect = surface.getBoundingClientRect();
+        const url = panel.mediaPath ? resolveMediaUrl(panel.mediaPath) : '';
+        const hadLayerSelection = Boolean(state.selectedLayerId);
         let latestOffX = origOffX;
         let latestOffY = origOffY;
         let moved = false;
 
         const onMove = (me) => {
-          const panelPxW = Math.max(24, (panel.w / 100) * contentW);
-          const panelPxH = Math.max(24, (panel.h / 100) * contentH);
-          const dxPct = ((me.clientX - startX) / panelPxW) * 140;
-          const dyPct = ((me.clientY - startY) / panelPxH) * 140;
           if (Math.abs(me.clientX - startX) > 3 || Math.abs(me.clientY - startY) > 3) moved = true;
-          // ±260 dépasse object-position 0–100 % : l'image peut sortir partiellement
-          // du cadre (rognée par la case), laissant une zone vide du fond de la case.
-          latestOffX = Math.max(-260, Math.min(260, Math.round((origOffX - dxPct) * 10) / 10));
-          latestOffY = Math.max(-260, Math.min(260, Math.round((origOffY - dyPct) * 10) / 10));
-          if (imgEl) {
-            imgEl.style.objectPosition = `${50 + latestOffX / 2}% ${50 + latestOffY / 2}%`;
+          const nextOff = computeDragOffsetPct(
+            origOffX,
+            origOffY,
+            me.clientX - startX,
+            me.clientY - startY,
+            surfRect.width,
+            surfRect.height
+          );
+          latestOffX = nextOff.offsetX;
+          latestOffY = nextOff.offsetY;
+          const liveModel = {
+            fit: panel.imageFit === 'contain' ? 'contain' : 'cover',
+            zoom: panel.imageZoom ?? 1,
+            offsetX: latestOffX,
+            offsetY: latestOffY,
+          };
+          applyArtworkBoxToEl(imgEl, url, surfW, surfH, liveModel);
+          if (selectedPanel?.id === panelId && !state.selectedLayerId) {
+            syncTransformBoxDom(el, panel, contentW, contentH, imgEl, url, liveModel, 'Fond');
           }
         };
 
@@ -2199,7 +2877,7 @@ function bindBoardEvents(
             });
             actions.selectPanel(panelId, false);
             await actions.refreshWorkspace(activePage?.id);
-          } else if (selectionChanged) {
+          } else if (selectionChanged || hadLayerSelection) {
             actions.selectPanel(panelId);
           }
         };
@@ -2233,9 +2911,14 @@ function bindBoardEvents(
         const liveBase = patchPanelsLocally(pagePanels, liveMove);
         const posUpdates = withCanonicalRealignment(liveBase, liveMove, panelId, gapPct);
         const livePatched = patchPanelsLocally(liveBase, posUpdates);
-        const shapeUpdates = computeMoveShapeRefresh(livePatched, panelId, { fixedGap, gapPct });
+        const shapeUpdates = computeMoveShapeRefresh(livePatched, panelId, {
+          fixedGap,
+          gapPct,
+          pageWidth: contentW,
+          pageHeight: contentH,
+        });
         for (const u of mergePanelUpdates(posUpdates, shapeUpdates)) {
-          applyLiveSiblingUpdate(container, livePatched, u);
+          applyLiveSiblingUpdate(container, livePatched, u, contentW, contentH);
         }
       };
 
@@ -2252,7 +2935,12 @@ function bindBoardEvents(
           const liveBase = patchPanelsLocally(pagePanels, liveMove);
           const posUpdates = withCanonicalRealignment(liveBase, liveMove, panelId, gapPct);
           const livePatched = patchPanelsLocally(liveBase, posUpdates);
-          const shapeUpdates = computeMoveShapeRefresh(livePatched, panelId, { fixedGap, gapPct });
+          const shapeUpdates = computeMoveShapeRefresh(livePatched, panelId, {
+            fixedGap,
+            gapPct,
+            pageWidth: contentW,
+            pageHeight: contentH,
+          });
           await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
             updates: mergePanelUpdates(posUpdates, shapeUpdates),
           });
@@ -2367,7 +3055,12 @@ function bindBoardEvents(
           gapPct
         );
         const patched = patchPanelsLocally(pagePanels, posUpdates);
-        const shapeUpdates = computeMoveShapeRefresh(patched, panelId, { fixedGap, gapPct });
+        const shapeUpdates = computeMoveShapeRefresh(patched, panelId, {
+          fixedGap,
+          gapPct,
+          pageWidth: contentW,
+          pageHeight: contentH,
+        });
         const updates = mergePanelUpdates(posUpdates, shapeUpdates);
         await apiRequest('PATCH', `/api/pages/${encodeURIComponent(activePage.id)}/panels/batch`, {
           updates,
@@ -2411,7 +3104,7 @@ function bindBoardEvents(
         latestVerts = snapVertexAngleTo45(latestVerts, idx, 4);
         handle.style.left = `${latestVerts[idx][0]}%`;
         handle.style.top = `${latestVerts[idx][1]}%`;
-        updateLiveShapeInDom(container, panel, latestVerts, curves);
+        updateLiveShapeInDom(container, panel, latestVerts, curves, panel.cornerRadii, panel.edgeModes, contentW, contentH);
 
         latestSibUpdates = computeObliqueSiblingAdaptation(
           pagePanels,
@@ -2422,7 +3115,7 @@ function bindBoardEvents(
           { fixedGap, gapPct }
         );
         for (const u of latestSibUpdates) {
-          applyLiveSiblingUpdate(container, pagePanels, u);
+          applyLiveSiblingUpdate(container, pagePanels, u, contentW, contentH);
         }
       };
 
@@ -2472,36 +3165,46 @@ function bindBoardEvents(
       const origRadii = parseCornerRadii(panel.cornerRadii);
       const p0 = verts[idx];
       const p1 = verts[(idx + 1) % verts.length];
-      const baseGeo = computeEdgeGeometry(p0, p1, origCurves[idx], 1, 1);
+      const panelPxW = Math.max(24, (panel.w / 100) * contentW);
+      const panelPxH = Math.max(24, (panel.h / 100) * contentH);
+      const baseGeo = computeEdgeGeometry(p0, p1, origCurves[idx], panelPxW / 100, panelPxH / 100);
+      const bulgeScale = (panelPxW / 100 + panelPxH / 100) / 2;
 
       let latestCurves = [...origCurves];
       let moved = false;
       const startX = e.clientX;
       const startY = e.clientY;
-      const panelPxW = Math.max(24, (panel.w / 100) * contentW);
-      const panelPxH = Math.max(24, (panel.h / 100) * contentH);
 
       const onMove = (me) => {
         if (Math.hypot(me.clientX - startX, me.clientY - startY) > 3) moved = true;
-        const dxLocal = ((me.clientX - startX) / panelPxW) * 100;
-        const dyLocal = ((me.clientY - startY) / panelPxH) * 100;
-        const deltaCurve = dxLocal * baseGeo.nx + dyLocal * baseGeo.ny;
+        const dxPx = me.clientX - startX;
+        const dyPx = me.clientY - startY;
+        const deltaCurve = (dxPx * baseGeo.nx + dyPx * baseGeo.ny) / bulgeScale;
         latestCurves = [...origCurves];
         latestCurves[idx] = Math.max(
           -25,
           Math.min(25, Math.round((origCurves[idx] + deltaCurve) * 10) / 10)
         );
-        const curGeo = computeEdgeGeometry(p0, p1, latestCurves[idx], 1, 1);
-        handle.style.left = `${curGeo.hx}%`;
-        handle.style.top = `${curGeo.hy}%`;
-        updateLiveShapeInDom(container, panel, verts, latestCurves, origRadii);
+        const curGeo = computeEdgeGeometry(p0, p1, latestCurves[idx], panelPxW / 100, panelPxH / 100);
+        handle.style.left = `${((curGeo.hx / panelPxW) * 100).toFixed(2)}%`;
+        handle.style.top = `${((curGeo.hy / panelPxH) * 100).toFixed(2)}%`;
+        updateLiveShapeInDom(
+          container,
+          panel,
+          verts,
+          latestCurves,
+          origRadii,
+          origModes,
+          contentW,
+          contentH
+        );
 
         const rectSibs = computeRectShapeSiblingAdaptation(
           pagePanels,
           panelId,
           latestCurves,
           origRadii,
-          { fixedGap, gapPct, edgeModes: origModes }
+          { fixedGap, gapPct, edgeModes: origModes, pageWidth: contentW, pageHeight: contentH }
         );
         const obliqueSibs = panel.clipPolygon
           ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
@@ -2510,7 +3213,7 @@ function bindBoardEvents(
             })
           : [];
         for (const u of mergePanelUpdates(rectSibs, obliqueSibs)) {
-          applyLiveSiblingUpdate(container, pagePanels, u);
+          applyLiveSiblingUpdate(container, pagePanels, u, contentW, contentH);
         }
       };
 
@@ -2525,7 +3228,7 @@ function bindBoardEvents(
           panelId,
           latestCurves,
           origRadii,
-          { fixedGap, gapPct, edgeModes: origModes }
+          { fixedGap, gapPct, edgeModes: origModes, pageWidth: contentW, pageHeight: contentH }
         );
         const obliqueSibs = panel.clipPolygon
           ? computeObliqueSiblingAdaptation(pagePanels, panelId, verts, verts, latestCurves, {
@@ -2580,6 +3283,8 @@ function bindBoardEvents(
         fixedGap,
         gapPct,
         edgeModes: modes,
+        pageWidth: contentW,
+        pageHeight: contentH,
       });
       const obliqueSibs = panel.clipPolygon
         ? computeObliqueSiblingAdaptation(pagePanels, panelId, vertsNow, vertsNow, curves, {
@@ -2660,20 +3365,20 @@ function bindBoardEvents(
         panelEl.style.top = `${rect.y}%`;
         panelEl.style.width = `${rect.w}%`;
         panelEl.style.height = `${rect.h}%`;
-        updateLiveShapeInDom(container, panel, null, null, radii);
+        updateLiveShapeInDom(container, panel, null, null, radii, null, contentW, contentH);
         const adjacents = computeAdjacentPanelsOnResize(pagePanels, panelId, origRect, rect, {
           fixedGap,
           gapPct,
         });
-        for (const u of adjacents) applyLiveSiblingUpdate(container, pagePanels, u);
+        for (const u of adjacents) applyLiveSiblingUpdate(container, pagePanels, u, contentW, contentH);
         const shapeSibs = computeRectShapeSiblingAdaptation(
           pagePanels,
           panelId,
           [0, 0, 0, 0],
           radii,
-          { fixedGap, gapPct, mirrorEdges: false }
+          { fixedGap, gapPct, mirrorEdges: false, pageWidth: contentW, pageHeight: contentH }
         );
-        for (const u of shapeSibs) applyLiveSiblingUpdate(container, pagePanels, u);
+        for (const u of shapeSibs) applyLiveSiblingUpdate(container, pagePanels, u, contentW, contentH);
         return { adjacents, shapeSibs };
       };
 
@@ -2709,7 +3414,7 @@ function bindBoardEvents(
           panelId,
           [0, 0, 0, 0],
           latestRadii,
-          { fixedGap, gapPct, mirrorEdges: false }
+          { fixedGap, gapPct, mirrorEdges: false, pageWidth: contentW, pageHeight: contentH }
         );
         const updates = withCanonicalRealignment(
           pagePanels,
@@ -3276,14 +3981,71 @@ function bindBoardEvents(
       await actions.refreshWorkspace(activePage?.id);
     });
 
-    container.querySelector('#pnl-zoom')?.addEventListener('change', async (e) => {
+    const previewBaseZoom = (rawZoom) => {
+      const nextZoom = clampArtworkZoom(rawZoom);
+      const panelEl = container.querySelector(`[data-panel-id="${CSS.escape(selectedPanel.id)}"]`);
+      const imgEl = panelEl?.querySelector('.board-panel-media');
+      const { surfW, surfH } = getPanelSurfaceDims(selectedPanel, contentW, contentH);
+      const url = selectedPanel.mediaPath ? resolveMediaUrl(selectedPanel.mediaPath) : '';
+      const model = {
+        fit: selectedPanel.imageFit === 'contain' ? 'contain' : 'cover',
+        zoom: nextZoom,
+        offsetX: selectedPanel.imageOffsetX || 0,
+        offsetY: selectedPanel.imageOffsetY || 0,
+      };
+      applyArtworkBoxToEl(imgEl, url, surfW, surfH, model);
+      if (!state.selectedLayerId) {
+        syncTransformBoxDom(panelEl, selectedPanel, contentW, contentH, imgEl, url, model, 'Fond');
+      }
+      syncInspectorZoomFields(false, nextZoom);
+      return nextZoom;
+    };
+
+    const commitBaseZoom = async (rawZoom) => {
+      const nextZoom = clampArtworkZoom(rawZoom);
       await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
-        imageZoom: Number(e.target.value),
+        imageZoom: nextZoom,
+      });
+      await actions.refreshWorkspace(activePage?.id);
+    };
+
+    container.querySelector('#pnl-zoom')?.addEventListener('input', (e) => {
+      previewBaseZoom(e.target.value);
+    });
+    container.querySelector('#pnl-zoom')?.addEventListener('change', (e) => {
+      commitBaseZoom(e.target.value);
+    });
+    container.querySelector('#pnl-zoom-num')?.addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      if (Number.isFinite(v) && v >= LAYER_ZOOM_MIN && v <= LAYER_ZOOM_MAX) {
+        previewBaseZoom(v);
+      }
+    });
+    container.querySelector('#pnl-zoom-num')?.addEventListener('change', (e) => {
+      commitBaseZoom(e.target.value);
+    });
+    container.querySelectorAll('[data-base-zoom-step]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const delta = Number(btn.dataset.baseZoomStep) || 0;
+        commitBaseZoom(Number(selectedPanel.imageZoom ?? 1) + delta);
+      });
+    });
+    container.querySelector('[data-base-zoom-reset]')?.addEventListener('click', () => {
+      commitBaseZoom(1);
+    });
+    container.querySelector('#btn-pnl-recenter')?.addEventListener('click', async () => {
+      await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
+        imageOffsetX: 0,
+        imageOffsetY: 0,
       });
       await actions.refreshWorkspace(activePage?.id);
     });
 
     // ---- Compositing layers ("couches") ----
+    container.querySelector('#btn-switch-move-mode')?.addEventListener('click', () => {
+      actions.setBoardMode('move');
+    });
+
     const patchSelectedPanelLayers = async (nextLayers, { selectLayerId = null } = {}) => {
       await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
         imageLayers: nextLayers,
@@ -3349,6 +4111,16 @@ function bindBoardEvents(
       }
     });
 
+    container.querySelectorAll('[data-select-base-artwork]').forEach((row) => {
+      row.addEventListener('click', () => actions.selectPanel(selectedPanel.id));
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          actions.selectPanel(selectedPanel.id);
+        }
+      });
+    });
+
     container.querySelectorAll('[data-layer-row]').forEach((row) => {
       row.addEventListener('click', () => actions.selectLayer(row.dataset.layerRow));
       row.addEventListener('keydown', (e) => {
@@ -3359,19 +4131,70 @@ function bindBoardEvents(
       });
     });
 
-    container.querySelector('#pnl-layer-zoom')?.addEventListener('input', (e) => {
-      // Live preview on the board; persisted on 'change'.
+    const previewLayerZoom = (rawZoom) => {
+      const layerId = state.selectedLayerId;
+      if (!layerId) return clampArtworkZoom(rawZoom);
+      const layer = (selectedPanel.imageLayers || []).find((l) => l.id === layerId);
+      if (!layer) return clampArtworkZoom(rawZoom);
+      const nextZoom = clampArtworkZoom(rawZoom);
+      const panelEl = container.querySelector(`[data-panel-id="${CSS.escape(selectedPanel.id)}"]`);
+      const imgEl = panelEl?.querySelector(`[data-layer-id="${CSS.escape(layerId)}"]`);
+      const { surfW, surfH } = getPanelSurfaceDims(selectedPanel, contentW, contentH);
+      const url = layer.mediaPath ? resolveMediaUrl(layer.mediaPath) : '';
+      const model = {
+        fit: layer.fit === 'cover' ? 'cover' : 'contain',
+        zoom: nextZoom,
+        offsetX: layer.offsetX || 0,
+        offsetY: layer.offsetY || 0,
+      };
+      applyArtworkBoxToEl(imgEl, url, surfW, surfH, model);
+      const label = layer.mediaTitle || (layer.mediaPath || '').split('/').pop() || 'Couche';
+      syncTransformBoxDom(panelEl, selectedPanel, contentW, contentH, imgEl, url, model, label);
+      syncInspectorZoomFields(true, nextZoom);
+      return nextZoom;
+    };
+
+    const commitLayerZoom = async (rawZoom) => {
       const layerId = state.selectedLayerId;
       if (!layerId) return;
-      const imgEl = container.querySelector(`[data-layer-id="${CSS.escape(layerId)}"]`);
-      if (imgEl) imgEl.style.transform = `scale(${Number(e.target.value)})`;
-    });
+      const nextZoom = clampArtworkZoom(rawZoom);
+      const nextLayers = currentLayers().map((l) =>
+        l.id === layerId ? { ...l, zoom: nextZoom } : l
+      );
+      await patchSelectedPanelLayers(nextLayers);
+    };
 
-    container.querySelector('#pnl-layer-zoom')?.addEventListener('change', async (e) => {
+    container.querySelector('#pnl-layer-zoom')?.addEventListener('input', (e) => {
+      previewLayerZoom(e.target.value);
+    });
+    container.querySelector('#pnl-layer-zoom')?.addEventListener('change', (e) => {
+      commitLayerZoom(e.target.value);
+    });
+    container.querySelector('#pnl-layer-zoom-num')?.addEventListener('input', (e) => {
+      const v = Number(e.target.value);
+      if (Number.isFinite(v) && v >= LAYER_ZOOM_MIN && v <= LAYER_ZOOM_MAX) {
+        previewLayerZoom(v);
+      }
+    });
+    container.querySelector('#pnl-layer-zoom-num')?.addEventListener('change', (e) => {
+      commitLayerZoom(e.target.value);
+    });
+    container.querySelectorAll('[data-layer-zoom-step]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const layer = currentLayers().find((l) => l.id === state.selectedLayerId);
+        if (!layer) return;
+        const delta = Number(btn.dataset.layerZoomStep) || 0;
+        commitLayerZoom(Number(layer.zoom ?? 1) + delta);
+      });
+    });
+    container.querySelector('[data-layer-zoom-reset]')?.addEventListener('click', () => {
+      commitLayerZoom(1);
+    });
+    container.querySelector('#btn-layer-recenter')?.addEventListener('click', async () => {
       const layerId = state.selectedLayerId;
       if (!layerId) return;
       const nextLayers = currentLayers().map((l) =>
-        l.id === layerId ? { ...l, zoom: Number(e.target.value) } : l
+        l.id === layerId ? { ...l, offsetX: 0, offsetY: 0 } : l
       );
       await patchSelectedPanelLayers(nextLayers);
     });

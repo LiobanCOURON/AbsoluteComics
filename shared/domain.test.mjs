@@ -20,6 +20,10 @@ import {
 import { buildPdfFromJpegPages } from './pdf-builder.mjs';
 import {
   MAX_PANEL_LAYERS,
+  computeCornerScaleZoom,
+  computeDragOffsetPct,
+  computeImageBoxPct,
+  computeImageBoxRect,
   formatPanelLayers,
   parsePanelLayers,
   sanitizePanelLayers,
@@ -28,6 +32,7 @@ import {
   applyCornerShapeRect,
   buildPanelShapeSvgPathData,
   buildPanelSvgPathData,
+  buildPolygonShapeSegments,
   buildRoundedRectPathData,
   computeAdjacentPanelsOnResize,
   computeCanonicalGapRealignment,
@@ -39,6 +44,7 @@ import {
   findPanelAtPoint,
   fixedGapPctForPage,
   getInclinationDeg,
+  parseEdgeCurves,
   parsePolygonVertices,
   resolveCornerShapeRect,
   setEdgeInclinationDeg,
@@ -733,7 +739,7 @@ test('deux excroissances sur un même côté : la conversion se compose au lieu 
   // src ne retire que sa propre contribution.
   const panels = [
     { id: 'src', x: 65, y: 37.5, w: 35, h: 22.3, edgeCurves: '[0,0,20,25]', edgeModes: '["curve","curve","peak","curve"]', cornerRadii: '[0,12,12,0]' },
-    { id: 'v', x: 12.4, y: 46.3, w: 51.1, h: 31.1, edgeCurves: '[0,-0.2,-4.4,0,25,0]', edgeModes: '["curve","curve","curve","curve","peak","curve"]', cornerRadii: '[0,0,0,0,0,0]', clipPolygon: '0 0, 86.5 0, 86 7.6, 100 45.8, 100 100, 0 100' },
+    { id: 'v', x: 12.4, y: 46.3, w: 51.1, h: 31.1, edgeCurves: '[0,-0.2,-3.8,0,25,0]', edgeModes: '["curve","curve","curve","curve","peak","curve"]', cornerRadii: '[0,0,0,0,0,0]', clipPolygon: '0 0, 86.5 0, 86 7.6, 100 45.8, 100 100, 0 100' },
     { id: 'b', x: 50.8, y: 78.9, w: 49.2, h: 21.1, edgeCurves: '[0,0,0,0,0]', edgeModes: '["curve","curve","curve","curve","curve"]', cornerRadii: '[0,0,0,0,0]', clipPolygon: '0 24.2, 25.8 0, 100 0, 100 100, 0 100' },
   ];
   const opts = { fixedGap: true, edgeModes: ['curve', 'curve', 'peak', 'curve'], prevCurves: [0, 0, 20, 25] };
@@ -850,7 +856,7 @@ test('excroissance courbe sur case plus large : bosse décalée puis plat', () =
   const b = updates.find((u) => u.id === 'b');
   assert.ok(b);
   assert.equal(b.patch.clipPolygon, '0 0, 33.3 6, 67.3 0, 100 0, 100 100, 0 100');
-  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [-2.2, -1.5, 0, 0, 0, 0]);
+  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [-1.5, -1.5, 0, 0, 0, 0]);
   assert.equal(JSON.parse(b.patch.edgeModes).every((m) => m === 'curve'), true);
   // L'apex de la bosse est décalé de l'écart réel entre les deux cordes (2) :
   // la case n'est ni trop peu ni trop déformée.
@@ -948,7 +954,7 @@ test('excroissance courbe vers la case du dessus : chaîne inversée et signes e
   const b = updates.find((u) => u.id === 'b');
   assert.ok(b);
   assert.equal(b.patch.clipPolygon, '0 0, 100 0, 100 100, 67.4 100, 33.3 81.6, 0 100');
-  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [0, 0, 0, -2.2, -3.4, 0]);
+  assert.deepEqual(JSON.parse(b.patch.edgeCurves), [0, 0, 0, -2.2, -2.3, 0]);
 });
 
 test('computeRectShapeSiblingAdaptation mirrors curves at equal pixel depth across sizes', () => {
@@ -1026,3 +1032,218 @@ test('panel layers: sanitize drops invalid entries, clamps zoom/offset, dedupes 
   assert.deepEqual(parsePanelLayers(null), []);
   assert.deepEqual(sanitizePanelLayers(undefined), []);
 });
+
+test('computeImageBoxRect & computeImageBoxPct handle contain/cover, zoom < 1 and > 1, and linear offsets', () => {
+  // Square PNG (500x500) inside square box (400x400), scaled down to 0.5x and shifted right +25%, down -10%
+  const shrunk = computeImageBoxRect(400, 400, 500, 500, {
+    fit: 'contain',
+    zoom: 0.5,
+    offsetX: 25,
+    offsetY: -10,
+  });
+  assert.equal(shrunk.w, 200);
+  assert.equal(shrunk.h, 200);
+  assert.equal(shrunk.centerX, 300); // 400 * (0.5 + 0.25)
+  assert.equal(shrunk.centerY, 160); // 400 * (0.5 - 0.10)
+  assert.equal(shrunk.x, 200);
+  assert.equal(shrunk.y, 60);
+
+  // Enlarged 2x cover on wide image (1000x500) inside tall box (200x400)
+  const enlarged = computeImageBoxRect(200, 400, 1000, 500, {
+    fit: 'cover',
+    zoom: 2,
+    offsetX: -20,
+    offsetY: 15,
+  });
+  assert.equal(enlarged.baseH, 400);
+  assert.equal(enlarged.baseW, 800);
+  assert.equal(enlarged.w, 1600);
+  assert.equal(enlarged.h, 800);
+  assert.equal(enlarged.centerX, 60); // 200 * (0.5 - 0.20)
+
+  // Shrunk cover (zoom 0.5) must keep natural aspect ratio without clipping to boxW
+  const shrunkCover = computeImageBoxRect(200, 400, 1000, 500, {
+    fit: 'cover',
+    zoom: 0.5,
+    offsetX: 0,
+    offsetY: 0,
+  });
+  assert.equal(shrunkCover.w, 400);
+  assert.equal(shrunkCover.h, 200);
+
+  // Percentage helper matches pixel rect
+  const pct = computeImageBoxPct(400, 400, 500, 500, {
+    fit: 'contain',
+    zoom: 0.5,
+    offsetX: 25,
+    offsetY: -10,
+  });
+  assert.equal(pct.widthPct, 50);
+  assert.equal(pct.heightPct, 50);
+  assert.equal(pct.leftPct, 50);
+  assert.equal(pct.topPct, 15);
+});
+
+test('computeDragOffsetPct moves 1:1 with pointer delta and clamps to limits', () => {
+  const moved = computeDragOffsetPct(10, -10, 40, 80, 200, 400);
+  assert.equal(moved.offsetX, 30); // +40/200 * 100 = +20%
+  assert.equal(moved.offsetY, 10); // +80/400 * 100 = +20%
+
+  const clamped = computeDragOffsetPct(250, -250, 100, -100, 200, 200);
+  assert.equal(clamped.offsetX, 260);
+  assert.equal(clamped.offsetY, -260);
+});
+
+test('computeCornerScaleZoom enlarges outward, shrinks inward, and clamps to min/max', () => {
+  // Center at (100, 100), start corner at (150, 150) (dist = 50*sqrt(2))
+  const enlarged = computeCornerScaleZoom(1, 100, 100, 150, 150, 200, 200);
+  assert.equal(enlarged, 2);
+
+  const shrunk = computeCornerScaleZoom(1, 100, 100, 150, 150, 125, 125);
+  assert.equal(shrunk, 0.5);
+
+  const minClamped = computeCornerScaleZoom(1, 100, 100, 150, 150, 100, 100);
+  assert.equal(minClamped, 0.15);
+
+  const maxClamped = computeCornerScaleZoom(2, 100, 100, 150, 150, 500, 500);
+  assert.equal(maxClamped, 4);
+});
+
+test('excroissance latérale (bord droit → gauche wrap-around) : polygone propre, aplatissement et orphelin', () => {
+  const panels = [
+    { id: 'left', x: 0, y: 0, w: 49, h: 36 },
+    { id: 'right', x: 51, y: 0, w: 49, h: 36, edgeCurves: '[5,0,0,0]', cornerRadii: '[0,8,0,0]' },
+  ];
+  const updates = computeRectShapeSiblingAdaptation(panels, 'left', [0, 14, 0, 0], [0, 0, 0, 0], {
+    fixedGap: true,
+    edgeModes: ['curve', 'peak', 'curve', 'curve'],
+    pageWidth: 1654,
+    pageHeight: 2339,
+  });
+  const r = updates.find((u) => u.id === 'right');
+  assert.ok(r, 'la case de droite suit le bord droit de la case de gauche');
+  const verts = parsePolygonVertices(r.patch.clipPolygon);
+  const curves = JSON.parse(r.patch.edgeCurves);
+  const radii = JSON.parse(r.patch.cornerRadii);
+  assert.equal(verts.length, 5, '5 sommets propres sans torsion ni duplication');
+  assert.deepEqual(verts[1], [100, 0]);
+  assert.deepEqual(verts[2], [100, 100]);
+  assert.ok(verts[4][0] > 5 && verts[4][1] > 40 && verts[4][1] < 60, 'sommet de pointe au milieu du bord gauche');
+  assert.equal(curves[0], 5, 'la courbe propre du bord haut est préservée à l’indice 0');
+  assert.equal(radii[1], 8, 'l’arrondi TR est préservé à l’indice 1');
+
+  const nextPanels = [
+    { ...panels[0], edgeCurves: '[0,14,0,0]', edgeModes: '["curve","peak","curve","curve"]' },
+    { ...panels[1], ...r.patch },
+  ];
+  const idemp = computeRectShapeSiblingAdaptation(nextPanels, 'left', [0, 14, 0, 0], [0, 0, 0, 0], {
+    fixedGap: true,
+    edgeModes: ['curve', 'peak', 'curve', 'curve'],
+    prevCurves: [0, 14, 0, 0],
+    pageWidth: 1654,
+    pageHeight: 2339,
+  });
+  assert.equal(idemp.length, 0);
+
+  const flat = computeRectShapeSiblingAdaptation(nextPanels, 'left', [0, 0, 0, 0], [0, 0, 0, 0], {
+    fixedGap: true,
+    prevCurves: [0, 14, 0, 0],
+    pageWidth: 1654,
+    pageHeight: 2339,
+  });
+  const rFlat = flat.find((u) => u.id === 'right');
+  assert.ok(rFlat);
+  assert.equal(rFlat.patch.clipPolygon, null);
+  assert.equal(JSON.parse(rFlat.patch.edgeCurves)[0], 5);
+  assert.equal(rFlat.patch.cornerRadii, '[0,8,0,0]');
+
+  const orphans = computeOrphanedConversionRestores(
+    [
+      { ...panels[0], y: 60 },
+      { ...panels[1], ...r.patch },
+    ],
+    {}
+  );
+  assert.equal(orphans.length, 1);
+  assert.equal(orphans[0].patch.clipPolygon, null);
+  assert.equal(orphans[0].patch.cornerRadii, '[0,8,0,0]');
+});
+
+test('page A4 non carrée : écart perpendiculaire en pixels constant sur excroissance bas et côté', () => {
+  const pageW = 1654;
+  const pageH = 2339;
+  const samplePx = (panel) => {
+    const verts = parsePolygonVertices(panel.clipPolygon);
+    const curves = parseEdgeCurves(panel.edgeCurves, verts.length);
+    const modes = panel.edgeModes ? JSON.parse(panel.edgeModes) : verts.map(() => 'curve');
+    const pw = (panel.w / 100) * pageW;
+    const ph = (panel.h / 100) * pageH;
+    const ox = (panel.x / 100) * pageW;
+    const oy = (panel.y / 100) * pageH;
+    const segs = buildPolygonShapeSegments(verts, curves, modes, null, pw, ph);
+    const pts = [];
+    let cur = [0, 0];
+    for (const s of segs) {
+      if (s.type === 'M') {
+        cur = [s.x, s.y];
+      } else if (s.type === 'L') {
+        for (let i = 0; i <= 160; i += 1) {
+          const t = i / 160;
+          pts.push([ox + cur[0] * (1 - t) + s.x * t, oy + cur[1] * (1 - t) + s.y * t]);
+        }
+        cur = [s.x, s.y];
+      } else if (s.type === 'Q') {
+        for (let i = 0; i <= 160; i += 1) {
+          const t = i / 160;
+          const mt = 1 - t;
+          pts.push([
+            ox + mt * mt * cur[0] + 2 * mt * t * s.cx + t * t * s.x,
+            oy + mt * mt * cur[1] + 2 * mt * t * s.cy + t * t * s.y,
+          ]);
+        }
+        cur = [s.x, s.y];
+      }
+    }
+    return pts;
+  };
+
+  {
+    const src = { id: 'p1', x: 0, y: 0, w: 49.25, h: 32, edgeCurves: '[0,0,14,0]' };
+    const bot = { id: 'p3', x: 0, y: 33.5, w: 100, h: 30 };
+    const upd = computeRectShapeSiblingAdaptation([src, bot], 'p1', [0, 0, 14, 0], [0, 0, 0, 0], {
+      fixedGap: true,
+      pageWidth: pageW,
+      pageHeight: pageH,
+    });
+    const sib = { ...bot, ...upd[0].patch };
+    const srcPts = samplePx(src).filter((p) => p[1] >= 0.32 * pageH - 0.5);
+    const sibPts = samplePx(sib).filter((p) => p[1] <= 0.45 * pageH && p[0] >= 25 && p[0] <= 0.4925 * pageW - 10);
+    const gaps = sibPts.map((q) => Math.min(...srcPts.map((p) => Math.hypot(p[0] - q[0], p[1] - q[1]))));
+    const spread = Math.max(...gaps) - Math.min(...gaps);
+    assert.ok(spread < 4, `écart bas A4 constant (${spread.toFixed(2)}px)`);
+  }
+
+  {
+    const src = { id: 'p1', x: 0, y: 0, w: 49.25, h: 32, edgeCurves: '[0,14,0,0]' };
+    const right = { id: 'p2', x: 50.75, y: 0, w: 49.25, h: 32 };
+    const upd = computeRectShapeSiblingAdaptation([src, right], 'p1', [0, 14, 0, 0], [0, 0, 0, 0], {
+      fixedGap: true,
+      pageWidth: pageW,
+      pageHeight: pageH,
+    });
+    const sib = { ...right, ...upd[0].patch };
+    const srcPts = samplePx(src).filter((p) => p[0] >= 0.4925 * pageW - 0.5);
+    const sibPts = samplePx(sib).filter((p) => p[0] <= 0.62 * pageW && p[1] >= 25 && p[1] <= 0.32 * pageH - 25);
+    const gaps = sibPts.map((q) => Math.min(...srcPts.map((p) => Math.hypot(p[0] - q[0], p[1] - q[1]))));
+    const spread = Math.max(...gaps) - Math.min(...gaps);
+    assert.ok(spread < 3, `écart droite A4 constant (${spread.toFixed(2)}px)`);
+  }
+});
+
+test('computePanelShapeOverflow tient compte du ratio largeur/hauteur', () => {
+  const ovTall = computePanelShapeOverflow({ edgeCurves: '[0,20,0,0]', cornerRadii: '[0,0,0,0]' }, 200, 600);
+  assert.ok(ovTall.right > 38 && ovTall.right < 42, `right overflow = ${ovTall.right}`);
+  assert.equal(ovTall.left, 0);
+});
+
+

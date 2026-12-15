@@ -910,7 +910,15 @@ button {
 }
 
 /* Media Sketch Cards inside Left Dock */
+.media-dock-item {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+}
+
 .media-dock-card {
+  flex: 1;
+  min-width: 0;
   background: var(--bg-paper);
   border: 1.5px solid var(--border-ink);
   border-radius: var(--radius-sm);
@@ -930,13 +938,43 @@ button {
   transform: translateY(-1px);
 }
 
+.media-dock-stack-btn {
+  flex: none;
+  width: 26px;
+  border: 1.5px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  color: var(--ink-secondary);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.media-dock-stack-btn:hover {
+  border-color: var(--select-blue);
+  color: var(--select-blue);
+  background: #eff6ff;
+}
+
 .media-dock-thumb {
   width: 58px;
   height: 58px;
   border-radius: 4px;
   border: 1px solid var(--border-hairline);
   overflow: hidden;
-  background: var(--bg-surface);
+  background-color: #faf8f2;
+  background-image:
+    linear-gradient(45deg, #e5dfd1 25%, transparent 25%),
+    linear-gradient(-45deg, #e5dfd1 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e5dfd1 75%),
+    linear-gradient(-45deg, transparent 75%, #e5dfd1 75%);
+  background-size: 12px 12px;
+  background-position: 0 0, 0 6px, 6px -6px, -6px 0;
 }
 
 .media-dock-thumb img {
@@ -944,6 +982,10 @@ button {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.media-dock-thumb img[src$=".png" i] {
+  object-fit: contain;
 }
 
 .media-dock-info {
@@ -1031,6 +1073,7 @@ button {
 .board-panel-surface {
   position: absolute;
   inset: 0;
+  z-index: 1;
   background: #faf8f2;
   overflow: hidden;
 }
@@ -1054,31 +1097,20 @@ button {
 }
 
 .board-panel-media {
-  width: 100%;
-  height: 100%;
-  display: block;
-  pointer-events: none;
-}
-
-/* Compositing layers: stacked over the base image, alpha (PNG transparent)
-   preserved over the panel paper. Interactive only in Déplacer mode. */
-.board-panel-layer {
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
+  z-index: 1;
   display: block;
   pointer-events: none;
   user-select: none;
 }
 
-.board-panel.is-move-mode .board-panel-layer {
-  pointer-events: auto;
-  cursor: grab;
-}
-
-.board-panel.is-move-mode .board-panel-layer:active {
-  cursor: grabbing;
+/* Compositing layers: stacked over the base image, alpha (PNG transparent)
+   preserved over the panel paper. Hit-testing is alpha-aware in board-view. */
+.board-panel-layer {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  user-select: none;
 }
 
 .board-panel-layer.is-selected {
@@ -1086,7 +1118,106 @@ button {
     drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.9));
 }
 
-/* Layer list in the panel inspector */
+.board-panel.is-move-mode .board-panel-surface {
+  cursor: grab;
+}
+
+.board-panel.is-move-mode .board-panel-surface:active {
+  cursor: grabbing;
+}
+
+/* On-canvas transform box (clipped inside .board-panel-surface) & corner controls */
+.layer-transform-box {
+  position: absolute;
+  border: 1.5px dashed var(--select-blue);
+  pointer-events: none;
+  z-index: 44;
+  box-sizing: border-box;
+}
+
+.layer-transform-controls {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 46;
+}
+
+.layer-transform-label {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  background: var(--select-blue);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  max-width: calc(100% - 14px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 2px 6px rgba(31, 28, 24, 0.18);
+  pointer-events: none;
+}
+
+.layer-scale-handle {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  background: #ffffff;
+  border: 2px solid var(--select-blue);
+  border-radius: 2px;
+  pointer-events: auto;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  z-index: 47;
+}
+
+.layer-scale-handle:hover {
+  background: var(--select-blue);
+  border-color: #ffffff;
+}
+
+.layer-scale-handle.is-nw { cursor: nwse-resize; }
+.layer-scale-handle.is-ne { cursor: nesw-resize; }
+.layer-scale-handle.is-se { cursor: nwse-resize; }
+.layer-scale-handle.is-sw { cursor: nesw-resize; }
+
+/* Layer list & zoom controls in the panel inspector */
+.zoom-control-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zoom-control-row input[type='range'] {
+  flex: 1;
+  min-width: 60px;
+}
+
+.zoom-num-input {
+  width: 64px;
+  flex: none;
+  padding: 4px 6px;
+  min-height: 28px;
+  font-size: 12px;
+}
+
+.zoom-step-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.zoom-step-btn {
+  padding: 2px 7px;
+  min-height: 24px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .layer-row {
   display: flex;
   align-items: center;
@@ -1107,6 +1238,10 @@ button {
 .layer-row.is-selected {
   border-color: var(--select-blue);
   box-shadow: 0 0 0 1px var(--select-blue) inset;
+}
+
+.layer-row.is-base-row {
+  background: var(--bg-card);
 }
 
 .layer-row .layer-row-order {
@@ -1153,17 +1288,25 @@ button {
   display: flex;
   gap: 6px;
   align-items: center;
-  margin-top: 2px;
+  margin-top: 6px;
+  flex-wrap: wrap;
 }
 
-.board-panel.is-grayscale .board-panel-media {
+.board-panel.is-grayscale .board-panel-media,
+.board-panel.is-grayscale .board-panel-layer {
   filter: grayscale(100%) contrast(1.14);
+}
+
+.board-panel.is-grayscale .board-panel-layer.is-selected {
+  filter: grayscale(100%) contrast(1.14) drop-shadow(0 0 5px rgba(37, 99, 235, 0.95))
+    drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.9));
 }
 
 .board-panel.is-screentone .board-panel-surface::after {
   content: '';
   position: absolute;
   inset: 0;
+  z-index: 40;
   pointer-events: none;
   background-image: radial-gradient(rgba(24, 24, 27, 0.16) 0.9px, transparent 0.9px);
   background-size: 5px 5px;
@@ -1189,7 +1332,7 @@ button {
   position: absolute;
   top: 5px;
   left: 5px;
-  z-index: 30; /* above compositing layers */
+  z-index: 45; /* above compositing layers & screentone */
   padding: 1px 5px;
   background: rgba(255, 255, 255, 0.92);
   border: 1px solid var(--border-ink);
@@ -1212,7 +1355,7 @@ button {
   inset: -2px;
   border: 2px solid var(--select-blue);
   pointer-events: none;
-  z-index: 40; /* above compositing layers */
+  z-index: 40; /* above panel surface */
 }
 
 .panel-floating-bar {
@@ -1345,7 +1488,7 @@ button {
   position: absolute;
   bottom: 5px;
   left: 5px;
-  z-index: 30; /* above compositing layers */
+  z-index: 45; /* above compositing layers & screentone */
   padding: 1px 6px;
   background: rgba(31, 28, 24, 0.86);
   color: #ffffff;
@@ -1867,7 +2010,14 @@ button {
 
 .media-thumb {
   aspect-ratio: 4 / 3;
-  background: var(--bg-surface);
+  background-color: #faf8f2;
+  background-image:
+    linear-gradient(45deg, #e5dfd1 25%, transparent 25%),
+    linear-gradient(-45deg, #e5dfd1 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e5dfd1 75%),
+    linear-gradient(-45deg, transparent 75%, #e5dfd1 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
   border-bottom: 1px solid var(--border-hairline);
   overflow: hidden;
 }
@@ -1877,6 +2027,10 @@ button {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.media-thumb img[src$=".png" i] {
+  object-fit: contain;
 }
 
 .media-meta {

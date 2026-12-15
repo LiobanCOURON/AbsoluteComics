@@ -1,5 +1,6 @@
 import { apiRequest } from './modules/api.js';
 import { showToast } from './modules/ui-helpers.js';
+import { createPageHistoryManager } from '/shared/page-history.mjs';
 import { renderProjectsView } from './modules/views/projects-view.js';
 import { renderBoardView } from './modules/views/board-view.js';
 import { renderExportView } from './modules/views/export-view.js';
@@ -17,6 +18,7 @@ const state = {
   boardMode: 'resize',
   fixedGap: true,
   chatContextMediaId: null,
+  chatPreferI2i: false,
   docks: {
     media: true,
     bubbles: true,
@@ -27,8 +29,10 @@ const state = {
 };
 
 const mainEl = document.getElementById('app-main');
+const historyManager = createPageHistoryManager({ maxEntries: 40 });
 
 let boardDeleteInFlight = false;
+let historyOpInFlight = false;
 
 // The keyboard should never trigger a board shortcut while the person is
 // typing in a field, nor while an interactive control has focus (Enter would
@@ -39,10 +43,27 @@ const isTextEntryTarget = (target) => {
   return ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(target.tagName);
 };
 
+// Undo/Redo (Ctrl+Z / Ctrl+Y) only defers to native editing inside text controls,
+// so pressing Ctrl+Z right after clicking a toolbar button still undoes the board edit.
+const isTextInputTarget = (target) => {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
+};
+
 // Suppr / Entrée sur une case ou une bulle sélectionnée la supprime, comme le
 // bouton « Supprimer » et l'entrée du menu contextuel. Ignoré quand une modale
 // ou un menu contextuel est ouvert, ou quand le focus clavier est dans un champ.
 const isBoardDeleteKey = (key) => key === 'Delete' || key === 'Enter' || key === 'Return';
+
+function syncActivePageHistory({ record = true } = {}) {
+  if (!state.workspace || !state.activePageId) return;
+  if (record) {
+    historyManager.initOrSync(state.workspace, state.activePageId);
+  } else {
+    historyManager.syncWithoutRecording(state.workspace, state.activePageId);
+  }
+}
 
 async function deleteSelectedBoardItem() {
   if (boardDeleteInFlight) return;
@@ -126,8 +147,9 @@ const actions = {
     renderCurrentView();
   },
 
-  openChatWithMedia(mediaId, panelId = null) {
+  openChatWithMedia(mediaId, panelId = null, { i2i = true } = {}) {
     state.chatContextMediaId = mediaId || null;
+    state.chatPreferI2i = Boolean(i2i && mediaId);
     if (panelId) state.selectedPanelId = panelId;
     state.docks.chat = true;
     state.rightTab = 'chat';
@@ -137,9 +159,84 @@ const actions = {
     }, 20);
   },
 
+  setChatPreferI2i(val) {
+    state.chatPreferI2i = Boolean(val && state.chatContextMediaId);
+  },
+
   clearChatContextMedia() {
     state.chatContextMediaId = null;
+    state.chatPreferI2i = false;
     renderCurrentView();
+  },
+
+  canUndo() {
+    return Boolean(state.activePageId && historyManager.canUndo(state.activePageId));
+  },
+
+  canRedo() {
+    return Boolean(state.activePageId && historyManager.canRedo(state.activePageId));
+  },
+
+  async undo() {
+    if (historyOpInFlight || !state.workspace || !state.activePageId) return;
+    const pageId = state.activePageId;
+    const prevSnap = historyManager.stepUndo(pageId);
+    if (!prevSnap) return;
+    historyOpInFlight = true;
+    try {
+      await apiRequest('POST', `/api/pages/${encodeURIComponent(pageId)}/restore-snapshot`, prevSnap);
+      const ws = await apiRequest(
+        'GET',
+        `/api/projects/${encodeURIComponent(state.workspace.project.id)}`
+      );
+      state.workspace = ws;
+      if (state.selectedPanelId && !ws.panels.some((p) => p.id === state.selectedPanelId)) {
+        state.selectedPanelId = null;
+        state.selectedLayerId = null;
+      }
+      if (state.selectedBubbleId && !ws.bubbles.some((b) => b.id === state.selectedBubbleId)) {
+        state.selectedBubbleId = null;
+      }
+      syncActivePageHistory({ record: false });
+      await renderCurrentView();
+      showToast('Modification annulée.');
+    } catch (err) {
+      historyManager.stepRedo(pageId);
+      showToast(err.message, 'error');
+    } finally {
+      historyOpInFlight = false;
+    }
+  },
+
+  async redo() {
+    if (historyOpInFlight || !state.workspace || !state.activePageId) return;
+    const pageId = state.activePageId;
+    const nextSnap = historyManager.stepRedo(pageId);
+    if (!nextSnap) return;
+    historyOpInFlight = true;
+    try {
+      await apiRequest('POST', `/api/pages/${encodeURIComponent(pageId)}/restore-snapshot`, nextSnap);
+      const ws = await apiRequest(
+        'GET',
+        `/api/projects/${encodeURIComponent(state.workspace.project.id)}`
+      );
+      state.workspace = ws;
+      if (state.selectedPanelId && !ws.panels.some((p) => p.id === state.selectedPanelId)) {
+        state.selectedPanelId = null;
+        state.selectedLayerId = null;
+      }
+      if (state.selectedBubbleId && !ws.bubbles.some((b) => b.id === state.selectedBubbleId)) {
+        state.selectedBubbleId = null;
+      }
+      syncActivePageHistory({ record: false });
+      await renderCurrentView();
+      showToast('Modification rétablie.');
+    } catch (err) {
+      historyManager.stepUndo(pageId);
+      showToast(err.message, 'error');
+    } finally {
+      historyOpInFlight = false;
+    }
   },
 
   toggleDock(name, forceValue) {
@@ -163,6 +260,7 @@ const actions = {
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
     state.selectedLayerId = null;
+    syncActivePageHistory({ record: false });
     renderCurrentView();
   },
 
@@ -195,12 +293,16 @@ const actions = {
   async openProject(projectId, nextView = 'board') {
     try {
       const ws = await apiRequest('GET', `/api/projects/${encodeURIComponent(projectId)}`);
+      historyManager.clear();
       state.workspace = ws;
       state.activePageId = ws.pages[0]?.id || null;
       state.selectedPanelId = null;
       state.selectedBubbleId = null;
       state.selectedLayerId = null;
+      state.chatContextMediaId = null;
+      state.chatPreferI2i = false;
       state.view = nextView;
+      syncActivePageHistory({ record: false });
       await renderCurrentView();
       window.scrollTo(0, 0);
     } catch (err) {
@@ -217,6 +319,7 @@ const actions = {
       state.selectedBubbleId = null;
       state.selectedLayerId = null;
       state.view = 'export';
+      syncActivePageHistory({ record: false });
       await renderCurrentView();
       window.scrollTo(0, 0);
     } catch (err) {
@@ -235,6 +338,7 @@ const actions = {
       const targetPage = preferredPageId || state.activePageId;
       const exists = ws.pages.some((p) => p.id === targetPage);
       state.activePageId = exists ? targetPage : ws.pages[0]?.id || null;
+      syncActivePageHistory({ record: true });
       if (rerender) {
         await renderCurrentView();
       }
@@ -247,6 +351,7 @@ const actions = {
     const res = await apiRequest('GET', '/api/projects');
     state.projects = res.projects;
     if (deletedId && state.workspace?.project.id === deletedId) {
+      historyManager.clear();
       state.workspace = null;
       state.activePageId = null;
       state.view = 'projects';
@@ -257,12 +362,16 @@ const actions = {
   async onProjectCreated(workspace) {
     const res = await apiRequest('GET', '/api/projects');
     state.projects = res.projects;
+    historyManager.clear();
     state.workspace = workspace;
     state.activePageId = workspace.pages[0]?.id || null;
     state.selectedPanelId = null;
     state.selectedBubbleId = null;
     state.selectedLayerId = null;
+    state.chatContextMediaId = null;
+    state.chatPreferI2i = false;
     state.view = 'board';
+    syncActivePageHistory({ record: false });
     await renderCurrentView();
     window.scrollTo(0, 0);
   },
@@ -273,11 +382,26 @@ const actions = {
 // de l'atelier (il fuiterait à chaque re-rendu).
 window.addEventListener('keydown', (e) => {
   if (state.view !== 'board' || !state.workspace) return;
+  const modalRoot = document.getElementById('modal-root');
+  if (modalRoot && !modalRoot.hidden) return;
+
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const lower = String(e.key || '').toLowerCase();
+    if ((lower === 'z' && !e.shiftKey) || lower === 'y' || (lower === 'z' && e.shiftKey)) {
+      if (isTextInputTarget(e.target)) return;
+      e.preventDefault();
+      if (lower === 'z' && !e.shiftKey) {
+        actions.undo();
+      } else {
+        actions.redo();
+      }
+      return;
+    }
+  }
+
   if (!state.selectedPanelId && !state.selectedBubbleId) return;
   if (!isBoardDeleteKey(e.key)) return;
   if (isTextEntryTarget(e.target)) return;
-  const modalRoot = document.getElementById('modal-root');
-  if (modalRoot && !modalRoot.hidden) return;
   if (document.querySelector('.ac-context-menu')) return;
   e.preventDefault();
   deleteSelectedBoardItem();
@@ -294,6 +418,7 @@ async function init() {
       );
       state.workspace = ws;
       state.activePageId = ws.pages[0]?.id || null;
+      syncActivePageHistory({ record: false });
     }
 
     const params = new URLSearchParams(window.location.search);

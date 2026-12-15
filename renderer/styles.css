@@ -1725,6 +1725,8 @@ button {
   border-radius: 12px 12px 4px 12px;
   font-size: 12px;
   color: var(--ink-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .chat-msg-assistant {
@@ -1737,6 +1739,8 @@ button {
   flex-direction: column;
   gap: 7px;
   font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Bulle d'attente pendant une génération ComfyUI lancée depuis le chat. */

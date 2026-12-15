@@ -26,6 +26,7 @@ const DEFAULT_SETTINGS = {
     apiKey: '',
     model: 'llama3.1:8b',
     temperature: 0.7,
+    vision: 'auto',
   },
   comfyui: {
     endpoint: 'http://127.0.0.1:8188',
@@ -33,6 +34,7 @@ const DEFAULT_SETTINGS = {
     negativePrompt:
       'blurry, lowres, speech bubble, text, watermark, signature, extra limbs, deformed anatomy',
     defaultWorkflowId: 'qwen-21-turbo-gen',
+    defaultI2iWorkflowId: '',
   },
 };
 
@@ -467,6 +469,142 @@ export function createStorage({
     touchProjectByPage(pageId);
     db.prepare('DELETE FROM pages WHERE id = ?').run(pageId);
     return { deleted: true };
+  }
+
+  function restorePageSnapshot(pageId, snapshot = {}) {
+    const pageRow = db.prepare('SELECT * FROM pages WHERE id = ?').get(pageId);
+    if (!pageRow) throw new Error('Planche introuvable.');
+    const chapter = db.prepare('SELECT * FROM chapters WHERE id = ?').get(pageRow.chapter_id);
+    const projectId = chapter?.project_id || null;
+
+    const snapPage = snapshot?.page || {};
+    const snapPanels = Array.isArray(snapshot?.panels) ? snapshot.panels : [];
+    const snapBubbles = Array.isArray(snapshot?.bubbles) ? snapshot.bubbles : [];
+
+    const existingMediaIds = new Set(
+      projectId
+        ? db
+            .prepare('SELECT id FROM media_assets WHERE project_id = ?')
+            .all(projectId)
+            .map((r) => r.id)
+        : []
+    );
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(
+        'UPDATE pages SET title = ?, notes = ?, page_width = ?, page_height = ?, margin = ?, gutter = ? WHERE id = ?'
+      ).run(
+        snapPage.title ?? pageRow.title,
+        snapPage.notes ?? pageRow.notes,
+        Number(snapPage.pageWidth) || pageRow.page_width,
+        Number(snapPage.pageHeight) || pageRow.page_height,
+        snapPage.margin !== undefined ? Number(snapPage.margin) : pageRow.margin,
+        snapPage.gutter !== undefined ? Number(snapPage.gutter) : pageRow.gutter,
+        pageId
+      );
+
+      db.prepare('DELETE FROM bubbles WHERE page_id = ?').run(pageId);
+      db.prepare('DELETE FROM panels WHERE page_id = ?').run(pageId);
+
+      const insertPanel = db.prepare(
+        `INSERT INTO panels (
+          id, page_id, sort_order, x, y, w, h,
+          clip_polygon, edge_curves, edge_modes, corner_radii,
+          border_width, border_radius, script_text, image_prompt, negative_prompt,
+          media_id, media_anchor, image_fit, image_zoom, image_offset_x, image_offset_y,
+          image_layers, seed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const validPanelIds = new Set();
+      for (let i = 0; i < snapPanels.length; i += 1) {
+        const p = snapPanels[i];
+        const pid = String(p?.id || newId('pnl'));
+        validPanelIds.add(pid);
+        const safeMediaId = p?.mediaId && existingMediaIds.has(p.mediaId) ? p.mediaId : null;
+        const safeLayers = Array.isArray(p?.imageLayers)
+          ? p.imageLayers.filter((l) => l && existingMediaIds.has(l.mediaId))
+          : [];
+        insertPanel.run(
+          pid,
+          pageId,
+          Number(p?.sortOrder) || i + 1,
+          Number(p?.x) || 0,
+          Number(p?.y) || 0,
+          Number(p?.w) || 20,
+          Number(p?.h) || 20,
+          p?.clipPolygon || null,
+          p?.edgeCurves || null,
+          p?.edgeModes || null,
+          p?.cornerRadii || null,
+          Number(p?.borderWidth ?? 2.5),
+          Number(p?.borderRadius ?? 2),
+          String(p?.scriptText || ''),
+          String(p?.imagePrompt || ''),
+          String(p?.negativePrompt || ''),
+          safeMediaId,
+          p?.mediaAnchor || 'free',
+          p?.imageFit || 'cover',
+          Number(p?.imageZoom ?? 1),
+          Number(p?.imageOffsetX ?? 0),
+          Number(p?.imageOffsetY ?? 0),
+          formatPanelLayers(safeLayers),
+          p?.seed ?? null
+        );
+      }
+
+      const insertBubble = db.prepare(
+        `INSERT INTO bubbles (
+          id, page_id, panel_id, type, speaker, text,
+          x, y, w, h, tail_x, tail_y, font_size, align, sort_order,
+          position_locked, tail_style
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (let i = 0; i < snapBubbles.length; i += 1) {
+        const b = snapBubbles[i];
+        const bid = String(b?.id || newId('bbl'));
+        const safePanelId = b?.panelId && validPanelIds.has(b.panelId) ? b.panelId : null;
+        insertBubble.run(
+          bid,
+          pageId,
+          safePanelId,
+          b?.type || 'speech',
+          String(b?.speaker || ''),
+          String(b?.text || ''),
+          Number(b?.x) || 0,
+          Number(b?.y) || 0,
+          Number(b?.w) || 20,
+          Number(b?.h) || 12,
+          Number(b?.tailX) || 0,
+          Number(b?.tailY) || 0,
+          Number(b?.fontSize ?? 15),
+          b?.align || 'center',
+          Number(b?.sortOrder) || i + 1,
+          b?.positionLocked ? 1 : 0,
+          b?.tailStyle === 'curved' ? 'curved' : 'straight'
+        );
+      }
+
+      touchProjectByPage(pageId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const updatedPage = mapPageRow(db.prepare('SELECT * FROM pages WHERE id = ?').get(pageId));
+    const panels = db
+      .prepare('SELECT * FROM panels WHERE page_id = ? ORDER BY sort_order ASC')
+      .all(pageId)
+      .map(mapPanelRow);
+    const bubbles = db
+      .prepare('SELECT * FROM bubbles WHERE page_id = ? ORDER BY sort_order ASC')
+      .all(pageId)
+      .map(mapBubbleRow);
+
+    return { page: updatedPage, panels, bubbles };
   }
 
   function applyTemplateToPage(pageId, templateId, { preserveScripts = true } = {}) {
@@ -1249,6 +1387,7 @@ export function createStorage({
   healComfyDefaultWorkflow();
 
   return {
+    baseRoot,
     dbPath,
     imagesDir: resolvedImagesDir,
     workflowsDir: resolvedWorkflowsDir,
@@ -1263,6 +1402,7 @@ export function createStorage({
     createPage,
     updatePage,
     deletePage,
+    restorePageSnapshot,
     applyTemplateToPage,
     createPanel,
     updatePanel,

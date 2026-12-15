@@ -1,6 +1,9 @@
 import {
   testLlmConnection,
   generateWithLlm,
+  runProjectChatWithLlm,
+  loadMediaAsDataUrl,
+  isLlmVisionCompatible,
   testComfyConnection,
   generatePanelImageWithComfy,
 } from './ai-connectors.mjs';
@@ -78,6 +81,12 @@ export function createApiRouter(storage) {
           preserveScripts: body.preserveScripts !== false,
         });
         return { status: 200, data: { panels } };
+      }
+
+      match = cleanPath.match(/^\/api\/pages\/([^/]+)\/restore-snapshot$/);
+      if (match && cleanMethod === 'POST') {
+        const pageId = decodeURIComponent(match[1]);
+        return { status: 200, data: storage.restorePageSnapshot(pageId, body) };
       }
 
       // Panels
@@ -205,8 +214,60 @@ export function createApiRouter(storage) {
         const referenceMedia = body?.referenceMediaId
           ? storage.getMediaAsset(body.referenceMediaId)
           : null;
-        const result = await generateWithLlm(settings.llm, { ...body, referenceMedia });
+        const refData =
+          referenceMedia && isLlmVisionCompatible(settings.llm)
+            ? await loadMediaAsDataUrl(storage, referenceMedia.id).catch(() => null)
+            : null;
+        const result = await generateWithLlm(settings.llm, {
+          ...body,
+          referenceMedia,
+          referenceMediaDataUrl: refData?.dataUrl || null,
+        });
         return { status: 200, data: result };
+      }
+      if (cleanMethod === 'POST' && cleanPath === '/api/ai/llm/chat') {
+        const settings = storage.getSettings();
+        const projectId = String(body?.projectId || '').trim();
+        if (!projectId) {
+          return { status: 400, data: { error: 'projectId requis.' } };
+        }
+        let savedUserMessage = null;
+        if (!body?.resumeState) {
+          const text = String(body?.message || '').trim();
+          if (!text) {
+            return { status: 400, data: { error: 'Message requis.' } };
+          }
+          savedUserMessage = storage.addChatMessage(projectId, {
+            role: 'user',
+            text,
+            panelId: body?.selectedPanelId || null,
+            contextMediaId: body?.contextMediaId || null,
+          });
+        }
+        const result = await runProjectChatWithLlm(storage, settings, {
+          ...body,
+          skipMessageId: savedUserMessage?.id || null,
+        });
+        if (result.status === 'needs_page_renders') {
+          return { status: 200, data: result };
+        }
+        const assistantMessage = storage.addChatMessage(projectId, {
+          role: 'assistant',
+          text: result.reply,
+          panelId: result.targetPanelId || body?.selectedPanelId || null,
+          variations: result.variations || [],
+          contextMediaId: body?.contextMediaId || null,
+        });
+        return {
+          status: 200,
+          data: {
+            status: 'done',
+            message: assistantMessage,
+            variations: result.variations || [],
+            toolEvents: result.toolEvents || [],
+            visionUsed: Boolean(result.visionUsed),
+          },
+        };
       }
       if (cleanMethod === 'POST' && cleanPath === '/api/ai/comfy/test') {
         const settings = storage.getSettings();

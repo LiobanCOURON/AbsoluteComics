@@ -42,6 +42,7 @@ import {
   snapVertexAngleTo45,
 } from '/shared/panel-geometry.mjs';
 import { apiRequest, readFileAsBase64, resolveMediaUrl } from '../api.js';
+import { renderPageToCanvas } from '../compositor.js';
 import { escapeHtml, showToast } from '../ui-helpers.js';
 import { openAiSettingsModal } from '../modals/ai-settings-modal.js';
 
@@ -272,12 +273,22 @@ function renderBubblePaletteIcons() {
     .join('');
 }
 
-// Verrou du chat pendant une génération ComfyUI lancée depuis le chat :
-// variable module (et non state) pour survivre aux re-rendus complets du
-// renderer — le dock de chat réaffiche l'état « Génération en cours… » et
-// laisse le compositeur désactivé tant que la génération tourne.
-let chatComfyBusy = false;
-let chatComfyBusyPrompt = '';
+// Verrou du chat unifié pendant un échange LLM / tool-calling (y compris
+// génération ComfyUI ou rendu de planche) : variable module pour survivre
+// aux re-rendus complets du renderer.
+let chatBusy = false;
+let chatBusyStatus = 'Réflexion en cours…';
+let chatPendingUserText = '';
+let chatDraftText = '';
+
+async function renderWorkspacePageSnapshot(ws, pageNumber) {
+  const page = ws.pages.find((p) => Number(p.pageNumber) === Number(pageNumber));
+  if (!page) return null;
+  const pPanels = ws.panels.filter((p) => p.pageId === page.id);
+  const pBubbles = ws.bubbles.filter((b) => b.pageId === page.id);
+  const canvas = await renderPageToCanvas(page, pPanels, pBubbles, ws.project, { scale: 0.45 });
+  return canvas.toDataURL('image/jpeg', 0.85);
+}
 
 // Cache natural image dimensions keyed by resolved src so DOM artwork boxes
 // match Canvas export geometry synchronously across re-renders.
@@ -998,6 +1009,8 @@ export function renderBoardView(container, state, actions) {
           <button type="button" class="${boardMode === 'resize' ? 'is-active' : ''}" data-board-mode="resize" title="Redimensionner les cases, bords obliques et courbures">Redimensionner</button>
           <button type="button" class="${boardMode === 'move' ? 'is-active' : ''}" data-board-mode="move" title="Déplacer les médias à l'intérieur des cases">Déplacer</button>
         </div>
+        <button type="button" class="btn btn-sm" id="btn-board-undo" title="Annuler (Ctrl+Z)" aria-label="Annuler (Ctrl+Z)" ${actions.canUndo?.() ? '' : 'disabled'}>↶ Annuler</button>
+        <button type="button" class="btn btn-sm" id="btn-board-redo" title="Rétablir (Ctrl+Y)" aria-label="Rétablir (Ctrl+Y)" ${actions.canRedo?.() ? '' : 'disabled'}>↷ Rétablir</button>
         <button type="button" class="btn btn-sm" id="btn-add-panel">+ Case</button>
         <select id="board-zoom-select" class="select tabular" style="width:auto;" aria-label="Zoom de la planche">
           <option value="0.3" ${zoom === 0.3 ? 'selected' : ''}>30%</option>
@@ -1100,7 +1113,7 @@ export function renderBoardView(container, state, actions) {
               </div>
               ${
                 rightTab === 'chat'
-                  ? renderChatDockHtml(ws, pagePanels, selectedPanel, state)
+                  ? renderChatDockHtml(ws, pagePanels, selectedPanel, state, activePage)
                   : `<div class="dock-scroll">${renderInspectorHtml(ws, activePage, selectedPanel, selectedBubble, pagePanels, selectedLayerId, boardMode)}</div>`
               }
             </aside>
@@ -1125,8 +1138,9 @@ export function renderBoardView(container, state, actions) {
   );
 }
 
-function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
+function renderChatDockHtml(ws, pagePanels, selectedPanel, state, activePage = null) {
   const targetPanel = selectedPanel || pagePanels[0] || null;
+  const activePageNumber = activePage?.pageNumber || ws.pages[0]?.pageNumber || 1;
   const messages = ws.chatMessages || [];
   const contextMedia = state.chatContextMediaId
     ? ws.mediaAssets.find((m) => m.id === state.chatContextMediaId) || null
@@ -1170,25 +1184,29 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
           })
           .join('')
       : `<div class="chat-msg-assistant">
-          <div>Assistant de prompting IA : rédigez ou affinez vos prompts visuels et descriptions (le placement reste entièrement manuel).</div>
+          <div>Assistant de co-création : discutez de vos planches, demandez-lui d'inspecter une page, d'affiner un prompt ou de générer l'illustration d'une case.</div>
          </div>`;
 
-  // Pendant une génération : bulle d'attente en fin de fil + compositeur
-  // verrouillé (le prompt en cours reste visible dans la zone de saisie).
-  const pendingHtml = chatComfyBusy
+  const lastMsg = messages[messages.length - 1];
+  const showPendingUserBubble =
+    chatBusy &&
+    chatPendingUserText &&
+    !(lastMsg && lastMsg.role === 'user' && lastMsg.text === chatPendingUserText);
+  const pendingUserHtml = showPendingUserBubble
+    ? `<div class="chat-msg-user">${escapeHtml(chatPendingUserText)}</div>`
+    : '';
+
+  // Pendant une requête LLM / génération : bulle d'attente en fin de fil + compositeur verrouillé.
+  const pendingHtml = chatBusy
     ? `<div class="chat-msg-assistant chat-msg-pending" data-testid="chat-generation-pending">
         <div class="chat-pending-line">
           <span class="chat-pending-spinner" aria-hidden="true"></span>
-          <span>Génération en cours…</span>
+          <span id="chat-pending-status">${escapeHtml(chatBusyStatus)}</span>
         </div>
        </div>`
     : '';
-  const busyAttr = chatComfyBusy ? 'disabled' : '';
-  const textareaValue = chatComfyBusy
-    ? chatComfyBusyPrompt
-    : targetPanel?.imagePrompt
-    ? targetPanel.imagePrompt
-    : '';
+  const busyAttr = chatBusy ? 'disabled' : '';
+  const textareaValue = chatBusy ? '' : chatDraftText;
 
   return `
     <div class="chat-subheader">
@@ -1206,6 +1224,7 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
 
     <div class="chat-feed" id="chat-feed">
       ${feedHtml}
+      ${pendingUserHtml}
       ${pendingHtml}
     </div>
 
@@ -1216,8 +1235,11 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
             <div class="chat-context-chip" data-testid="chat-context-chip">
               <img src="${escapeHtml(resolveMediaUrl(contextMedia.relativePath))}" alt="${escapeHtml(contextMedia.title)}" />
               <div style="flex:1;min-width:0;">
-                <div style="font-weight:700;">Contexte système IA : ${escapeHtml(contextMedia.title)}</div>
-                <div style="color:var(--ink-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(contextMedia.relativePath)}</div>
+                <div style="font-weight:700;">Image source : ${escapeHtml(contextMedia.title)}</div>
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--ink-secondary);cursor:pointer;margin-top:2px;">
+                  <input type="checkbox" id="chk-chat-i2i" ${state.chatPreferI2i ? 'checked' : ''} ${busyAttr} />
+                  <span>Lancer dans le workflow I2I (img2img)</span>
+                </label>
               </div>
               <button type="button" class="icon-btn" id="btn-chat-clear-context" aria-label="Retirer l'image du contexte système">×</button>
             </div>
@@ -1225,21 +1247,18 @@ function renderChatDockHtml(ws, pagePanels, selectedPanel, state) {
           : ''
       }
       <div class="chat-target-note">
-        <span>Cible : <strong>${targetPanel ? `Case ${targetPanel.sortOrder}` : 'Planche active'}</strong></span>
+        <span>Cible : <strong>${targetPanel ? `Case ${targetPanel.sortOrder}` : 'Planche'}</strong> · Planche ${activePageNumber}</span>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-chat-open-settings" style="padding:0 4px;min-height:20px;font-size:11px;">Configurer IA</button>
       </div>
       <textarea
         id="chat-prompt-input"
         class="textarea"
         rows="2"
-        placeholder="Décrire votre idée ou demander une variante de prompt…"
-        aria-label="Décrire votre idée pour l'assistant IA"
+        placeholder="Demander conseil, voir une planche ou générer une case…"
+        aria-label="Message pour l'assistant IA"
         ${busyAttr}
       >${escapeHtml(textareaValue)}</textarea>
-      <div style="display:flex;gap:8px;">
-        <button type="button" class="btn btn-sm" id="btn-chat-llm" style="flex:1;" ${busyAttr}>Prompt LLM</button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-chat-comfy" style="flex:1;" ${busyAttr}>${chatComfyBusy ? 'Génération…' : 'Générer Case'}</button>
-      </div>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-chat-send" style="width:100%;" ${busyAttr}>${chatBusy ? 'Envoi en cours…' : 'Envoyer'}</button>
     </div>
   `;
 }
@@ -1886,6 +1905,13 @@ function bindBoardEvents(
     actions.setBoardZoom(Number(e.target.value));
   });
 
+  container.querySelector('#btn-board-undo')?.addEventListener('click', () => {
+    actions.undo?.();
+  });
+  container.querySelector('#btn-board-redo')?.addEventListener('click', () => {
+    actions.redo?.();
+  });
+
   container.querySelectorAll('[data-close-dock]').forEach((btn) => {
     btn.addEventListener('click', () => actions.toggleDock(btn.dataset.closeDock, false));
   });
@@ -2147,8 +2173,8 @@ function bindBoardEvents(
           },
         },
         {
-          label: 'Éditer avec IA (Chat système)',
-          onSelect: () => actions.openChatWithMedia(mediaId, selectedPanel?.id || null),
+          label: 'Éditer avec IA (workflow I2I)',
+          onSelect: () => actions.openChatWithMedia(mediaId, selectedPanel?.id || null, { i2i: true }),
         },
         { separator: true },
         {
@@ -2343,12 +2369,21 @@ function bindBoardEvents(
         },
       ];
 
-      if (panel.mediaId) {
+      const editableMediaId =
+        panel.mediaId ||
+        (Array.isArray(panel.imageLayers) && panel.imageLayers.length > 0
+          ? panel.imageLayers[panel.imageLayers.length - 1].mediaId
+          : null);
+
+      if (editableMediaId) {
         items.push({ separator: true });
         items.push({
-          label: 'Éditer l’image avec IA',
-          onSelect: () => actions.openChatWithMedia(panel.mediaId, panel.id),
+          label: 'Éditer l’image avec IA (I2I)',
+          onSelect: () => actions.openChatWithMedia(editableMediaId, panel.id, { i2i: true }),
         });
+      }
+
+      if (panel.mediaId) {
         items.push({
           label: `${panel.mediaAnchor === 'center' ? '✓ ' : ''}Fixer position : centre du décor`,
           onSelect: async () => {
@@ -3700,6 +3735,10 @@ function bindBoardEvents(
     actions.clearChatContextMedia();
   });
 
+  container.querySelector('#chk-chat-i2i')?.addEventListener('change', (e) => {
+    actions.setChatPreferI2i?.(e.target.checked);
+  });
+
   container.querySelector('#btn-chat-clear')?.addEventListener('click', async () => {
     await apiRequest('DELETE', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`);
     await actions.refreshWorkspace(activePage?.id);
@@ -3722,113 +3761,115 @@ function bindBoardEvents(
     });
   });
 
-  container.querySelector('#btn-chat-llm')?.addEventListener('click', async () => {
-    if (chatComfyBusy) return;
-    const inputEl = container.querySelector('#chat-prompt-input');
-    const idea = inputEl?.value.trim() || '';
-    if (!idea) {
-      showToast('Décrivez votre idée avant de lancer le LLM.', 'error');
-      return;
+  const chatInputEl = container.querySelector('#chat-prompt-input');
+  chatInputEl?.addEventListener('input', () => {
+    if (!chatBusy) {
+      chatDraftText = chatInputEl.value;
     }
-    const target = selectedPanel || pagePanels[0] || null;
-    await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
-      role: 'user',
-      text: idea,
-      panelId: target?.id || null,
-      contextMediaId: state.chatContextMediaId || null,
-    });
-
-    try {
-      const res = await apiRequest('POST', '/api/ai/llm/generate', {
-        mode: 'image_prompt',
-        format: ws.project.format,
-        scriptText: idea,
-        referenceMediaId: state.chatContextMediaId || null,
-      });
-      const promptText = res.text || '';
-      if (target) {
-        await apiRequest('PATCH', `/api/panels/${encodeURIComponent(target.id)}`, {
-          imagePrompt: promptText,
-        });
-      }
-      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
-        role: 'assistant',
-        text: `Prompt suggéré${target ? ` (case ${target.sortOrder})` : ''} : ${promptText}`,
-        panelId: target?.id || null,
-        contextMediaId: state.chatContextMediaId || null,
-      });
-    } catch (err) {
-      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
-        role: 'assistant',
-        text: `Endpoint LLM local indisponible (${err.message}). Vérifiez l'URL dans « Générateur ».`,
-        panelId: target?.id || null,
-      });
-    }
-    await actions.refreshWorkspace(activePage?.id);
   });
 
-  container.querySelector('#btn-chat-comfy')?.addEventListener('click', async () => {
-    if (chatComfyBusy) return;
+  const submitUnifiedChat = async () => {
+    if (chatBusy) return;
     const inputEl = container.querySelector('#chat-prompt-input');
+    const message = inputEl?.value.trim() || '';
+    if (!message) {
+      showToast('Écrivez un message avant d’envoyer.', 'error');
+      return;
+    }
+
     const target = selectedPanel || pagePanels[0] || null;
-    const prompt = inputEl?.value.trim() || target?.imagePrompt?.trim() || '';
-    if (!prompt) {
-      showToast('Décrivez la case à générer.', 'error');
-      return;
-    }
-    if (!target || !activePage) {
-      showToast('Ajoutez d’abord une case sur la planche.', 'error');
-      return;
-    }
+    const activePageNumber = activePage?.pageNumber || ws.pages[0]?.pageNumber || 1;
+    const activeContextMediaId = state.chatContextMediaId || null;
+    const preferImg2Img = Boolean(activeContextMediaId && state.chatPreferI2i);
 
-    await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
-      role: 'user',
-      text: `Générer case ${target.sortOrder} : ${prompt}`,
-      panelId: target.id,
-      contextMediaId: state.chatContextMediaId || null,
-    });
-
-    // Verrouille le chat et affiche « Génération en cours… » pendant tout
-    // l'appel ComfyUI (le re-rendu réaffiche l'état via chatComfyBusy).
-    chatComfyBusy = true;
-    chatComfyBusyPrompt = prompt;
-    await actions.refreshWorkspace(activePage.id);
+    chatDraftText = '';
+    chatBusy = true;
+    chatPendingUserText = message;
+    chatBusyStatus = 'Réflexion en cours…';
+    await actions.refreshWorkspace(activePage?.id);
 
     try {
-      const res = await apiRequest('POST', '/api/ai/comfy/generate', {
+      const pageSnapshots = {};
+      if (activePage) {
+        try {
+          const activeSnap = await renderWorkspacePageSnapshot(ws, activePage.pageNumber);
+          if (activeSnap) pageSnapshots[String(activePage.pageNumber)] = activeSnap;
+        } catch {
+          // Non-fatal: continue with metadata if snapshot rendering fails.
+        }
+      }
+
+      let response = await apiRequest('POST', '/api/ai/llm/chat', {
         projectId: ws.project.id,
-        pageId: activePage.id,
-        panelId: target.id,
-        prompt,
+        message,
+        activePageNumber,
+        selectedPanelId: target?.id || null,
+        contextMediaId: activeContextMediaId,
+        preferImg2Img,
+        pageSnapshots,
       });
-      await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
-        role: 'assistant',
-        text: `Illustration générée en ${res.dimensions.width}×${res.dimensions.height} (${res.asset.relativePath}).`,
-        panelId: target.id,
-        variations: [
-          {
-            mediaId: res.asset.id,
-            relativePath: res.asset.relativePath,
-            label: `Case ${target.sortOrder} · ${res.dimensions.width}×${res.dimensions.height}`,
-          },
-        ],
-      });
-      showToast('Case générée via ComfyUI.', 'success');
+
+      let continuationHops = 0;
+      while (response?.status === 'needs_page_renders' && continuationHops < 4) {
+        continuationHops += 1;
+        const requested = Array.isArray(response.requestedPages) ? response.requestedPages : [];
+        chatBusyStatus =
+          requested.length > 0
+            ? `Inspection de la planche ${requested.join(', ')}…`
+            : 'Inspection de la planche…';
+        const statusEl = document.querySelector('#chat-pending-status');
+        if (statusEl) statusEl.textContent = chatBusyStatus;
+
+        const nextSnapshots = { ...pageSnapshots };
+        for (const pageNum of requested) {
+          if (nextSnapshots[String(pageNum)]) continue;
+          try {
+            const snap = await renderWorkspacePageSnapshot(ws, pageNum);
+            if (snap) nextSnapshots[String(pageNum)] = snap;
+          } catch {
+            // Continue gracefully if a requested page fails to render.
+          }
+        }
+
+        response = await apiRequest('POST', '/api/ai/llm/chat', {
+          projectId: ws.project.id,
+          activePageNumber,
+          selectedPanelId: target?.id || null,
+          contextMediaId: activeContextMediaId,
+          preferImg2Img,
+          pageSnapshots: nextSnapshots,
+          resumeState: response.resumeState,
+        });
+      }
+
+      const generatedCount = Array.isArray(response?.variations) ? response.variations.length : 0;
+      if (generatedCount > 0) {
+        showToast(
+          generatedCount > 1
+            ? `${generatedCount} illustrations générées et appliquées.`
+            : 'Illustration générée et appliquée à la case.',
+          'success'
+        );
+      }
     } catch (err) {
-      // Un échec réseau (« inaccessible ») vient du port/endpoint ; une erreur
-      // de validation ComfyUI signifie au contraire que le serveur a répondu.
-      const isOffline = /inaccessible|ENOTFOUND|ECONNREFUSED|timeout/i.test(err.message);
       await apiRequest('POST', `/api/projects/${encodeURIComponent(ws.project.id)}/chat`, {
         role: 'assistant',
-        text: isOffline
-          ? `ComfyUI local hors ligne (${err.message}). Vérifiez le port dans « Générateur ».`
-          : `Génération refusée : ${err.message}`,
-        panelId: target.id,
-      });
+        text: `Assistant IA indisponible ou erreur (${err.message}). Vérifiez vos Paramètres IA.`,
+        panelId: target?.id || null,
+      }).catch(() => {});
     } finally {
-      chatComfyBusy = false;
-      chatComfyBusyPrompt = '';
-      await actions.refreshWorkspace(activePage.id);
+      chatBusy = false;
+      chatPendingUserText = '';
+      chatBusyStatus = 'Réflexion en cours…';
+      await actions.refreshWorkspace(activePage?.id);
+    }
+  };
+
+  container.querySelector('#btn-chat-send')?.addEventListener('click', submitUnifiedChat);
+  chatInputEl?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submitUnifiedChat();
     }
   });
 
@@ -4275,6 +4316,7 @@ function bindBoardEvents(
         await apiRequest('PATCH', `/api/panels/${encodeURIComponent(selectedPanel.id)}`, {
           imagePrompt: res.text || '',
         });
+        await actions.refreshWorkspace(activePage.id, false);
         status.className = 'status-banner is-ok';
         status.textContent = 'Prompt ComfyUI généré.';
       } catch (err) {
@@ -4326,7 +4368,16 @@ function bindBoardEvents(
           )
           .join('');
         select.insertAdjacentHTML('beforeend', options);
-        select.value = settingsRes.settings?.comfyui?.defaultWorkflowId || '';
+        const wantI2iPreset =
+          Boolean(state.chatPreferI2i && selectedPanel.mediaId && selectedPanel.mediaId === state.chatContextMediaId);
+        const i2iPick =
+          settingsRes.settings?.comfyui?.defaultI2iWorkflowId ||
+          workflows.find((w) => w.loadImageCount === 1)?.id ||
+          workflows.find((w) => w.hasLoadImage)?.id ||
+          '';
+        select.value = wantI2iPreset && i2iPick
+          ? i2iPick
+          : settingsRes.settings?.comfyui?.defaultWorkflowId || '';
         if (!select.value) select.selectedIndex = 0;
 
         const mediaOptions = ws.mediaAssets
@@ -4338,6 +4389,11 @@ function bindBoardEvents(
         for (const slot of ['#pnl-ref2', '#pnl-ref3']) {
           const el = container.querySelector(slot);
           if (el) el.innerHTML = `<option value="">Aucune…</option>${mediaOptions}`;
+        }
+        syncRefSlots();
+        if (wantI2iPreset) {
+          const chk = container.querySelector('#pnl-img2img');
+          if (chk && !chk.disabled) chk.checked = true;
         }
       } catch {
         // Keep the single "Défaut des réglages" option on failure.
